@@ -1,4 +1,4 @@
-Run `test-jolt/check.sh` for the Jolt public API tests and the JVM comparisons. It downloads Jolt 0.8.30 on Linux x86-64. Set `JOLT` to an installed binary on other platforms.
+Run `test-jolt/check.sh` for the Jolt public API tests and the JVM comparisons. It downloads Jolt 0.8.32 on Linux x86-64. Set `JOLT` to an installed binary on other platforms.
 
 Run `test-jolt/compare-leaves.sh` with `clojure` and `jolt` on PATH. Set `JOLT` to select a particular executable. The JVM run uses this checkout's compiled Java Leaf (run `clojure -T:build java` at the repository root first). Jolt loads the shared leaf from this checkout.
 
