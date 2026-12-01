@@ -134,3 +134,14 @@
           [s _] (cold disk addr settings)]
       (is (thrown? IllegalArgumentException
                    (warm/warm! s {:sync? false}))))))
+
+(deftest root-address-and-storage
+  (let [settings (Settings. (int 8))
+        storage  (st/->Storage (atom {}) (atom {}) settings)
+        s0       (into (set/sorted-set* {:branching-factor 8 :storage storage}) (range 100))]
+    (is (nil? (set/root-address s0)) "unstored")
+    (is (identical? storage (set/storage s0)))
+    (let [addr (set/store s0 storage)]
+      (is (= addr (set/root-address s0)))
+      (is (= addr (set/root-address (set/restore addr storage))))
+      (is (nil? (set/root-address (conj s0 1000))) "a change is unstored"))))

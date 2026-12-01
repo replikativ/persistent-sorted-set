@@ -176,3 +176,14 @@
               ((async-warm-then-sync-read)
                (fn [_] (done))
                (fn [err] (is (nil? err)) (js/console.error err) (done)))))
+
+(deftest root-address-and-storage
+  (let [opts {:branching-factor 8}
+        st   (u/storage (atom {}) (atom {}) opts)
+        s0   (reduce s/conj (s/sorted-set* (assoc opts :storage st)) (range 100))]
+    (is (nil? (s/root-address s0)) "unstored")
+    (is (identical? st (s/storage s0)))
+    (let [addr (s/store s0 st)]
+      (is (= addr (s/root-address s0)))
+      (is (= addr (s/root-address (s/restore addr st opts))))
+      (is (nil? (s/root-address (s/conj s0 1000))) "a change is unstored"))))

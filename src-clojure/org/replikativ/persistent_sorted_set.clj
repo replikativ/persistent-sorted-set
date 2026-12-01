@@ -625,6 +625,17 @@
    ;;     {:comparator} JVM (contains? r 5) => true       cljs => true
    (restore-by (or (:comparator opts) (:cmp opts) RT/DEFAULT_COMPARATOR) address storage opts)))
 
+(defn root-address
+  "The address this set's root was stored under, or nil while it has unstored
+   changes or has never been stored."
+  [^PersistentSortedSet set]
+  (.-_address set))
+
+(defn storage
+  "The storage this set reads its nodes from and stores them to, or nil."
+  [^PersistentSortedSet set]
+  (.-_storage set))
+
 (defn walk-addresses
   "Visit each address used by this set. Usable for cleaning up garbage left in
    storage from previous versions of the set.

@@ -1,5 +1,16 @@
 # Unreleased
 
+- **Warming works on Jolt, and `root-address` and `storage` are public on every runtime.**
+  `warm!` and `warm-trees!` walk Jolt's portable nodes with the same primitives as
+  ClojureScript, restoring each wave synchronously. `(root-address s)` is the address a set's
+  root was stored under (nil while it has unstored changes) and `(storage s)` its storage;
+  consumers read them instead of `_address`/`address` fields that differ per runtime. On
+  Jolt, `root-node` is public too.
+
+  A cold `slice` on Jolt restored every sibling branch after its range at each level: it
+  mapped over a chunked range of children. It now restores one child at a time, so it reads
+  the path to its range and nothing after it.
+
 - **Every stored branch records its children's measures: a cold write keeps the aggregate,
   `get-nth` reads one node per level, and `remeasure` repairs old trees.** A branch's measure
   was recomputed in every write arm from whichever children were in memory, and stored as
