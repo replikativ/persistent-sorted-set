@@ -14,10 +14,14 @@
      (when (< i size)
        (if (zero? (node/level n))
          (map #(arrays/aget keys %) (range i size))
-         (mapcat (fn [idx]
-                   (entries-from (branch/child n storage idx sync-opts) storage
-                                 (when (= idx i) from) cmp))
-                 (range i size)))))))
+         ;; One child at a time: mapping over a chunked range would restore
+         ;; every later sibling as soon as the first entry is read.
+         (letfn [(siblings [idx bound]
+                   (lazy-seq
+                    (when (< idx size)
+                      (lazy-cat (entries-from (branch/child n storage idx sync-opts) storage bound cmp)
+                                (siblings (inc idx) nil)))))]
+           (siblings i from)))))))
 
 (defn- entries-backward [n storage from cmp]
   (lazy-seq

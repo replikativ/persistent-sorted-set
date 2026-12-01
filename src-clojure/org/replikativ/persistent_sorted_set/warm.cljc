@@ -79,7 +79,13 @@
    `:by-level` and `:budget-exhausted?` are the point: they make a decaying
    warm visible as a metric before it is visible in p99. `:by-index` says where
    a shared budget actually went, keyed by each entry's `:key`."
-  #?(:cljs
+  #?(:jolt
+     (:require [org.replikativ.persistent-sorted-set :as pss]
+               [org.replikativ.persistent-sorted-set.branch :as branch]
+               [org.replikativ.persistent-sorted-set.impl.node :as node]
+               [org.replikativ.persistent-sorted-set.impl.storage :as storage]
+               [org.replikativ.persistent-sorted-set.util :as util])
+     :cljs
      (:require [is.simm.partial-cps.async :refer [await] :refer-macros [async]]
                [org.replikativ.persistent-sorted-set.btset :as btset]
                [org.replikativ.persistent-sorted-set.branch :refer [Branch]]
@@ -89,16 +95,18 @@
                [org.replikativ.persistent-sorted-set.arrays :as arrays]))
   #?(:cljs
      (:require-macros [org.replikativ.persistent-sorted-set.macros :refer [async+sync]]))
-  #?(:clj
-     (:import [org.replikativ.persistent_sorted_set PersistentSortedSet ANode Branch IStorage]
-              [java.util Comparator]
-              [java.util.concurrent Executors ExecutorService Callable Future TimeUnit])))
+  ;; Jolt reads :clj branches too; its nodes are the portable ones ClojureScript uses.
+  #?@(:jolt []
+      :clj
+      [(:import [org.replikativ.persistent_sorted_set PersistentSortedSet ANode Branch IStorage]
+                [java.util Comparator]
+                [java.util.concurrent Executors ExecutorService Callable Future TimeUnit])]))
 
 (def default-width
   "Concurrent in-flight restores. 64 measured optimal against local MinIO in
    datahike's rig (128 regressed there); 6 on ClojureScript for the browser's
    per-origin connection budget. A starting point to measure from."
-  #?(:clj 64 :cljs 6))
+  #?(:jolt 1 :clj 64 :cljs 6))
 
 (def default-budget
   "Nodes to restore at most. In a B-tree the interior is a geometric series, so
@@ -111,10 +119,12 @@
 ;; Platform primitives — everything that touches a node or the storage.
 
 (defn- branch? [n]
-  (instance? Branch n))
+  #?(:jolt (instance? org.replikativ.persistent_sorted_set.branch.Branch n)
+     :default (instance? Branch n)))
 
 (defn- node-level [n]
-  #?(:clj  (.level ^ANode n)
+  #?(:jolt (node/level n)
+     :clj  (.level ^ANode n)
      :cljs (node/level n)))
 
 (defn- child-bounds
@@ -123,7 +133,12 @@
    index whose key is >= the probe names the child that could contain it, for
    both ends of the range."
   [node cmp from to]
-  #?(:clj
+  #?(:jolt
+     (let [ks  (.-keys node)
+           lst (dec (alength ks))]
+       [(if from (min (max 0 (util/binary-search-l cmp ks lst from)) lst) 0)
+        (if to   (min (max 0 (util/binary-search-l cmp ks lst to)) lst) lst)])
+     :clj
      (let [^ANode node node
            ^Comparator cmp cmp
            lst (dec (.len node))]
@@ -136,11 +151,17 @@
         (if to   (min (max 0 (util/binary-search-l cmp ks lst to)) lst) lst)])))
 
 (defn- child-address [node i]
-  #?(:clj  (.address ^Branch node (int i))
+  #?(:jolt (branch/address node i)
+     :clj  (.address ^Branch node (int i))
      :cljs (when-let [addrs (.-addresses node)]
              (aget addrs i))))
 
-#?(:clj
+#?(:jolt
+   (defn- fetch-wave!
+     "Restore `reqs` one after another: Jolt's storage restores synchronously."
+     [reqs _width _opts]
+     (mapv (fn [{:keys [storage addr]}] (storage/restore storage addr {:sync? true})) reqs))
+   :clj
    (defn- fetch-wave!
      "Restore `reqs` ({:storage :addr ...}) with at most `width` in flight.
       A per-call pool rather than a shared one: nothing to own, nothing to shut
@@ -288,7 +309,16 @@
    :height height :budget-left left :budget-exhausted? exhausted?
    :budget-clamped? clamped? :ms (elapsed-ms t0)})
 
-#?(:clj
+#?(:jolt
+   (defn- root-entry
+     "A walk entry for one tree, or nil when there is nothing to walk."
+     [k pset from to]
+     (let [storage (pss/storage pset)
+           root    (when (or storage (.-root pset)) (pss/root-node pset))]
+       (when (and root storage)
+         {:key k :node root :storage storage :cmp (.-comparator pset)
+          :from from :to to})))
+   :clj
    (defn- root-entry
      "A walk entry for one tree, or nil when there is nothing to walk.
       `.root` restores from the stored address if it is not already in hand."
@@ -382,7 +412,7 @@
      (do
        (when (false? sync?)
          (throw (IllegalArgumentException.
-                 "warm-trees!: :sync? false is not supported on the JVM; run the (synchronous) walk in your own thread.")))
+                 "warm-trees!: :sync? false is supported on ClojureScript only; run the (synchronous) walk in your own thread.")))
        (let [entries (keep (fn [{:keys [key set from to]}]
                              (root-entry key set from to))
                            trees)]

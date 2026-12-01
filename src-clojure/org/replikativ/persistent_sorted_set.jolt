@@ -25,7 +25,8 @@
   clojure.lang.IObj
   (withMeta [_ m] (BTSet. root comparator settings m storage address cnt)))
 
-(defn- root-node
+(defn root-node
+  "This set's root node, restored from storage on first use."
   ([s] (root-node s sync-opts))
   ([s opts]
    (or (.-root s)
@@ -224,6 +225,17 @@
      (assert (some? (:root-address info)))
      (BTSet. nil (or (:comparator info) (:comparator opts) (:cmp opts) compare)
              settings (or (:meta info) (:meta opts)) backend (:root-address info) -1))))
+
+(defn root-address
+  "The address this set's root was stored under, or nil while it has unstored
+   changes or has never been stored."
+  [s]
+  (.-address s))
+
+(defn storage
+  "The storage this set reads its nodes from and stores them to, or nil."
+  [s]
+  (.-storage s))
 
 (defn walk-addresses
   "Visit the stored addresses reachable from this set. Return truthy from
