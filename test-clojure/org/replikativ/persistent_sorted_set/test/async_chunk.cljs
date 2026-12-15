@@ -1,5 +1,5 @@
 (ns org.replikativ.persistent-sorted-set.test.async-chunk
-  "Parity of the chunk-level async traversal (PAsyncChunkedSeq/achunk-next)
+  "Parity of btset/achunk-next and partial-cps chunk traversal
    against the sync Iter's IChunkedSeq: identical chunk boundaries and
    identical concatenated elements over identical slice bounds, including
    same-leaf right bounds and multi-leaf hops."
@@ -53,6 +53,12 @@
          expected-flat (vec (or (seq sync-iter) []))
          aslice (await (set/slice s-actual from to cmp {:sync? false}))
          actual-chunks (await (async-chunks aslice))
+         _ (when aslice
+             (is (satisfies? ps/PAsyncChunkedSeq aslice))
+             (when-let [[keys start end] (await (btset/achunk-next aslice))]
+               (let [[chunk] (await (ps/achunk-next aslice))]
+                 (is (identical? keys (.-arr chunk)))
+                 (is (= (- end start) (count chunk))))))
          fresh (fn [] (set/slice s-actual from to cmp {:sync? false}))
          generic (await (ps/into [] (await (fresh))))
          prefix (await (ps/into [] (take 3) (await (fresh))))
