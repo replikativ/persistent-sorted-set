@@ -1106,42 +1106,42 @@
   (-pr-writer [this writer opts]
     (-write writer (str this))))
 
-(defprotocol PAsyncChunkedSeq
-  "Chunk-level traversal of an async seq: one await per LEAF instead of one
-   per element (element-wise anext allocates a continuation per element —
-   measured ~4x slower than a chunk loop on warm data). `achunk-next`
-   resolves to `[keys-array start end next]`: consume `(arrays/aget keys i)`
-   for start <= i < end in a synchronous loop, then continue with `next`
-   (an async seq positioned at the next leaf, or nil) — or resolves nil when
-   the seq is exhausted. Boundary semantics mirror the sync Iter's
-   IChunkedSeq exactly (-chunked-first / -chunked-next)."
-  (achunk-next [this]))
-
-(extend-type AsyncSeq
-  PAsyncChunkedSeq
-  (achunk-next [this]
-    (async
-     (let [set   (.-set this)
-           left  (.-left this)
-           right (.-right this)]
-       (when (and left (path-lt left right))
-         (when (nil? (.-keys this))
-           (set! (.-keys this) (await (-keys-for set left {:sync? false})))
-           (set! (.-idx this) (path-get set left 0)))
-         (let [keys  (.-keys this)
-               start (.-idx this)
-               final? (path-same-leaf set left right)
-               end (if final? (path-get set right 0) (arrays/alength keys))
-               ;; The exclusive upper bound already ends this chunk. Avoid
-               ;; walking the tree again just to discard the successor.
-               next-path (when-not final?
-                           (await (-next-path set (path-set set left 0 (dec end))
-                                              {:sync? false})))]
-           [keys start end
-            (when (and next-path (path-lt next-path right))
-              (AsyncSeq. set next-path right nil nil))]))))))
+(defn achunk-next
+  "Read one leaf of a forward AsyncSeq. Resolves to [keys start end next]
+   or nil on exhaustion. Treat keys as read-only and use indices from start
+   inclusive to end exclusive. The next position is nil at the last leaf."
+  [^AsyncSeq this]
+  (async
+   (let [set   (.-set this)
+         left  (.-left this)
+         right (.-right this)]
+     (when (and left (path-lt left right))
+       (when (nil? (.-keys this))
+         (set! (.-keys this) (await (-keys-for set left {:sync? false})))
+         (set! (.-idx this) (path-get set left 0)))
+       (let [keys  (.-keys this)
+             start (.-idx this)
+             final? (path-same-leaf set left right)
+             end (if final? (path-get set right 0) (arrays/alength keys))
+             ;; The exclusive upper bound already ends this chunk. Avoid
+             ;; walking the tree again just to discard the successor.
+             next-path (when-not final?
+                         (await (-next-path set (path-set set left 0 (dec end))
+                                            {:sync? false})))]
+         [keys start end
+          (when (and next-path (path-lt next-path right))
+            (AsyncSeq. set next-path right nil nil))])))))
 
 #!------------------------------------------------------------------------------
+
+;; Keep the raw array API for scan kernels. Generic partial-cps consumers
+;; see the same read-only view as a synchronous Iter, including both bounds.
+(extend-type AsyncSeq
+  aseq/PAsyncChunkedSeq
+  (achunk-next [this]
+    (async
+     (when-let [[keys start end tail] (await (achunk-next this))]
+       [(Chunk. keys start end) tail]))))
 
 (declare -iter)
 

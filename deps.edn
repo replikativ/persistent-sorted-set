@@ -2,7 +2,7 @@
  :deps
  {org.clojure/clojure {:mvn/version "1.12.0"}
   ;; partial-cps moved to org.replikativ (namespaces unchanged)
-  org.replikativ/partial-cps {:mvn/version "0.1.68"}}
+  org.replikativ/partial-cps {:mvn/version "0.1.79"}}
  :deps/prep-lib {:ensure "target/classes"
                  :alias :build
                  :fn java}
