@@ -5,6 +5,7 @@
    same-leaf right bounds and multi-leaf hops."
   (:require [cljs.test :as test :refer-macros [is deftest testing]]
             [is.simm.partial-cps.async :refer [await] :refer-macros [async]]
+            [is.simm.partial-cps.sequence :as ps]
             [org.replikativ.persistent-sorted-set :as set]
             [org.replikativ.persistent-sorted-set.btset :as btset]
             [org.replikativ.persistent-sorted-set.test.storage.util
@@ -51,8 +52,18 @@
          expected-chunks (if (nil? sync-iter) [] (sync-chunks sync-iter))
          expected-flat (vec (or (seq sync-iter) []))
          aslice (await (set/slice s-actual from to cmp {:sync? false}))
-         actual-chunks (await (async-chunks aslice))]
-     (and (is (= expected-chunks actual-chunks)
+         actual-chunks (await (async-chunks aslice))
+         fresh (fn [] (set/slice s-actual from to cmp {:sync? false}))
+         generic (await (ps/into [] (await (fresh))))
+         prefix (await (ps/into [] (take 3) (await (fresh))))
+         shared (loop [s (await (fresh)) chunks []]
+                  (if-let [[chunk tail] (when s (await (ps/achunk-next s)))]
+                    (recur tail (conj chunks (mapv #(nth chunk %) (range (count chunk)))))
+                    chunks))]
+     (and (is (= expected-flat generic))
+          (is (= (vec (take 3 expected-flat)) prefix))
+          (is (= expected-chunks shared))
+          (is (= expected-chunks actual-chunks)
               (str "chunk boundaries diverge on [" from " " to "]"))
           (is (= expected-flat (vec (apply concat actual-chunks)))
               (str "flat elements diverge on [" from " " to "]"))))))

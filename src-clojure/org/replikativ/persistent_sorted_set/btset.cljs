@@ -1143,6 +1143,15 @@
 
 #!------------------------------------------------------------------------------
 
+;; Keep the raw array API for scan kernels. Generic partial-cps consumers
+;; see the same read-only view as a synchronous Iter, including both bounds.
+(extend-type AsyncSeq
+  aseq/PAsyncChunkedSeq
+  (achunk-next [this]
+    (async
+     (when-let [[keys start end tail] (await (achunk-next this))]
+       [(Chunk. keys start end) tail]))))
+
 (declare -iter)
 
 (deftype ReverseIter [^BTSet set left right keys idx]
