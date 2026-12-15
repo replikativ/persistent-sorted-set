@@ -15,7 +15,11 @@ standard set API it adds efficient slicing, transients, custom comparators, lazy
 storage on any backend, range statistics, and a content-addressed mode for CRDT sync. The only
 behavioral difference from `clojure.core/sorted-set` is that it can't store `nil`.
 
-Implementations are provided for both Clojure and ClojureScript.
+The full API is available on Clojure and ClojureScript. On Jolt, the same
+namespace provides synchronous `sorted-set*`, `conj`, `disj`, `replace`, `lookup`,
+and forward `slice` for count-based trees with diff buffering disabled. Use
+`store`, `restore`, and `walk-delta` with synchronous storage. These sets also
+support `seq`, `count`, and metadata. [Run the cross-runtime checks](test-jolt/README.md).
 
 ## Key features
 
@@ -142,30 +146,43 @@ The Clojure version can store a PersistentSortedSet on disk / in a DB / anywhere
 it lazily. Implement the `IStorage` interface:
 
 ```clojure
+(require '[org.replikativ.persistent-sorted-set.impl.nodes :as nodes])
+
+;; Use `nodes/node->blob` and `nodes/blob->leaf` / `nodes/blob->branch`.
+;;
+;; DO NOT hand-roll the field list. An earlier version of this README wrote only
+;; {:level :keys :addresses} for a Branch and the bare keys for a Leaf. That is
+;; INCOMPLETE and silently loses committed elements: it omits `slotsForStorage()`,
+;; the diff-buf buffered diffs. A buffered child is stored as its durable anchor
+;; PLUS the parent's slot, so persisting only the address drops every element
+;; buffered against that child. Measured: 40 elements at bf 8 with diff-buf 256,
+;; three added and committed — 43 in memory, 40 after restore, two gone. It also
+;; omitted `subtreeCount()` and the measure, which costs a full recount/recompute
+;; and changes the node's content address. See IStorage.store.
+;;
+;; `node->blob` also carries the node's own branching-factor / diff-buf-size /
+;; ref-type, so a restored node self-describes rather than silently adopting
+;; whatever the reading set happened to configure.
+
 (defrecord Storage [*storage]
   IStorage
   (store [_ node]
     (let [address (random-uuid)]
-      (swap! *storage assoc address
-        (pr-str
-          (if (instance? Branch node)
-            {:level     (.level ^Branch node)
-             :keys      (.keys ^Branch node)
-             :addresses (.addresses ^Branch node)}
-            (.keys ^Leaf node))))
+      (swap! *storage assoc address (pr-str (nodes/node->blob node)))
       address))
 
   (restore [_ address]
-    (let [value (-> (get @*storage address)
-                  (edn/read-string))]
-      (if (map? value)
-        (Branch. (int (:level value)) ^java.util.List (:keys value) ^java.util.List (:addresses value))
-        (Leaf. ^java.util.List value))))
+    (let [blob (edn/read-string (get @*storage address))]
+      (if (:level blob)
+        (nodes/blob->branch blob nil)
+        (nodes/blob->leaf blob nil))))
 
   (markFreed [_ address]
-    ;; Optional: track addresses that become obsolete during modifications.
-    ;; Called automatically when tree nodes are replaced during conj/disj.
-    ;; Enables garbage collection of unreachable nodes.
+    ;; A HINT that this address is superseded by the version being produced.
+    ;; NOT a reachability claim, and NOT safe to act on by deletion: under a
+    ;; content-addressed store an address reported here can be re-issued as live
+    ;; by the same commit, because a node whose content returns to a previous
+    ;; value gets the address it had then. Establish liveness yourself.
     nil)
 
   (accessed [_ address]
@@ -231,6 +248,20 @@ actually references, e.g. to GC unreferenced objects from your storage:
   @*alive-addresses)
 ```
 
+When two stored versions share lineage, `walk-delta` restores only the new-side
+nodes that are not part of a structurally shared subtree. This incrementally
+hydrates a read-through cache without listing the backing store:
+
+```clojure
+(set/walk-delta old-set new-set storage
+                (fn [address] (record-hydrated! address)))
+```
+
+The callback runs after each new-side node is restored or found resident. Its return
+value is ignored; unlike `walk-addresses`, it cannot prune the walk. In
+ClojureScript, pass `{:sync? false}` as the fifth argument for a continuation.
+Shared roots do no IO, and a small change reads only the changed frontier.
+
 See [test-clojure/org/replikativ/persistent_sorted_set/test/storage.clj](test-clojure/org/replikativ/persistent_sorted_set/test/storage.clj)
 for more examples.
 
@@ -239,6 +270,29 @@ for more examples.
 ClojureScript also supports durable storage. The `IStorage` interface works the same way, but
 `store`/`restore` return promises/async values, so it integrates with IndexedDB, remote storage
 APIs, and other async backends. Async-aware operations take a `:sync?` option.
+
+Every stored branch records the measure of each of its children, and its own measure is the
+fold of that record. A write therefore keeps the aggregate without reading anything beyond
+its path, whatever the measure is (nothing is subtracted, so min/max need no special case),
+`get-nth` reads one node per level, and `measure-slice` reads the two boundary paths. The
+record costs one measure value per child in each branch blob.
+
+A tree written by an earlier version has no records. It answers correctly, reads a branch's
+children the first time the record is needed, and stores the record for every branch a write
+passes, so it repairs itself as it is written. To repair it in one pass:
+
+```clojure
+(set/measure-census s)          ;=> {:branches 1203, :unknown 1203}
+(def s' (set/remeasure s))      ; same elements, same structure
+(set/store s')                  ; writes the branches that had no record
+(set/measure-census s')         ;=> {:branches 1203, :unknown 0}
+```
+
+A measure whose `merge` is not commutative cannot be combined with a diff buffer
+(`:diff-buf-size`); the JVM refuses the pair. See CHANGES.md for why.
+
+A consumer with its own node codec has to carry the blob's `:child-measures` key; see
+[doc/serialization.md](doc/serialization.md).
 
 ## Serialization
 
@@ -271,6 +325,31 @@ Count elements in a range without iterating through them — O(log n) via subtre
 (set/count-slice s 9000 nil)    ;=> 1000   ; 9000 ..
 (set/count-slice s 1000 2000 my-comparator)
 ```
+
+Every stored branch carries its count, and writes keep it that way. A tree written by an earlier
+version can hold branches stored without one — `count-slice` is still correct there, but it
+reads the children of each such branch it covers. `(set/count-census s)` reports how many
+there are and `(set/store (set/recount s))` repairs them, once:
+
+```clojure
+(set/count-census s)            ;=> {:branches 1203, :unknown 418}
+(def s' (set/recount s))        ; same elements, same structure
+(set/store s')                  ; writes the branches that had no count
+(set/count-census s')           ;=> {:branches 1203, :unknown 0}
+```
+
+`recount` rewrites the branches that had no count and the branches above them. Leaves are left
+alone and buffered edits stay buffered, with one exception: a branch that holds more buffered
+edits than its `:diff-buf-size` allows (rare — after a join, or when the budget was changed
+between writes) gets the excess flushed when it is rewritten, as on any write through it.
+Nothing is lost either way. It is worth running before heavy use of such a tree: until it has run, a write with a diff buffer that passes a branch without a count works
+that count out by reading the branch's subtree, which on a large tree is a long read inside
+one write.
+
+What a write reads, on a tree with every count: the path to the key; on a delete, the
+neighbours of each node on the path (to decide whether to rebalance); and, when a branch
+splits or borrows, the children of one of the two results, one level deep, to divide the
+count between them.
 
 ### Rank-based access (`get-nth`)
 

@@ -7,6 +7,7 @@
             [org.replikativ.persistent-sorted-set.branch :as branch :refer [Branch]]
             [org.replikativ.persistent-sorted-set.leaf :as leaf :refer [Leaf]]
             [org.replikativ.persistent-sorted-set.impl.node :as node]
+            [org.replikativ.persistent-sorted-set.impl.delta :as delta]
             [org.replikativ.persistent-sorted-set.impl.measure :as measure]
             [org.replikativ.persistent-sorted-set.impl.storage :as storage]
             [org.replikativ.persistent-sorted-set.impl.boundary :as b]
@@ -15,6 +16,19 @@
 (declare BTSet)
 
 (def ^:const UNINITIALIZED_HASH nil)
+
+(declare -root)
+
+(defn root-node
+  "Materialize and return the root node, restoring it from storage if this set is cold.
+
+   Exists for `diagnostics`, which must not read `(.-root set)` directly: that field is nil
+   until `-root` restores it, so every check in that namespace silently saw an EMPTY tree and
+   reported a cold set as healthy — `validate-full` true, `tree-stats` `:element-count 0`,
+   and `verification-coverage` claiming nothing was even skipped. The JVM half calls the
+   `root()` METHOD, which materializes, so this was a pure cross-runtime accident."
+  [^BTSet set]
+  (-root set {:sync? true}))
 
 (defn- -root
   [^BTSet set {:keys [sync?] :or {sync? true} :as opts}]
@@ -25,6 +39,27 @@
                  (when (and (nil? (.-root set)) (some? (.-address set)))
                    (assert (implements? storage/IStorage (.-storage set)))
                    (set! (.-root set) (await (storage/restore (.-storage set) (.-address set) opts)))
+                   ;; self-describing BRANCHING FACTOR, mirroring the JVM's root(). A node
+                   ;; knows the width it was written at and the caller cannot be expected to
+                   ;; remember it, so reopening a store with a different (or defaulted)
+                   ;; :branching-factor otherwise leaves the SET believing one width while its
+                   ;; nodes have another. On the JVM that is loud — an -ea AssertionError, or
+                   ;; ArrayIndexOutOfBounds in Stitch.copyAll without -ea. Here it is silent,
+                   ;; because cljs arrays are exact-sized and split/rebalance read the width
+                   ;; from the NODE's settings: nothing overflows, but a root grown by conjoin
+                   ;; is built from the SET's settings, so a post-restore tree can carry a root
+                   ;; at one width over children at another and diverge in SHAPE from the JVM
+                   ;; for the same operations.
+                   ;;
+                   ;; Adopted UNCONDITIONALLY rather than only upward from a default, exactly
+                   ;; as the JVM does: there is no safe way to run at a width the data
+                   ;; contradicts. The boundary and diff-buf adoptions below are the same
+                   ;; principle; this one was simply never ported (f3e977a is JVM-only).
+                   (let [node-bf (:branching-factor (.-settings (.-root set)))]
+                     (when (and (number? node-bf)
+                                (not= node-bf (:branching-factor (.-settings set))))
+                       (set! (.-settings set)
+                             (assoc (.-settings set) :branching-factor node-bf))))
                    ;; self-describing boundary: a restored node carries its split strategy; adopt
                    ;; it so conj/disj use the right splitter even when restore opts omitted it.
                    (let [nb (b/content-boundary (.-settings (.-root set)))]
@@ -33,13 +68,51 @@
                        ;; adoption via Settings.withBoundary). Otherwise a set restored with
                        ;; :diff-buf-size > 0 would run MST + diff-buf together, breaking canonical
                        ;; addressing. See doc/merkle-search-tree.md (Incompatibilities).
-                       (set! (.-settings set) (assoc (.-settings set) :boundary nb :diff-buf-size 0))))))
+                       (set! (.-settings set) (assoc (.-settings set) :boundary nb :diff-buf-size 0))))
+                   ;; diff-buf: adopt the NODE's budget too, mirroring the JVM's
+                   ;; PersistentSortedSet.root(). A node is self-describing, and a set
+                   ;; restored WITHOUT :diff-buf-size ran at 0 over nodes at N: reads were
+                   ;; fine (projection is driven by the node's own settings through child),
+                   ;; but the next write rebuilt through the SET's settings and dropped
+                   ;; every surviving sibling's buffered elements. The JVM records the
+                   ;; measurement for this exact shape — bf 16, budget 512, 6000 elements,
+                   ;; stored WITH slots then restored bare: 81 elements silently gone.
+                   ;; ClojureScript adopted the boundary above and not this, so the bare-
+                   ;; address restore path was exposed. (The root-BLOB path already carries
+                   ;; the budget via impl.nodes; only a restore from a bare address was.)
+                   ;;
+                   ;; Skipped under a content-defined boundary: the branch above has just
+                   ;; forced buffering off there, and MST + diff-buf is incompatible.
+                   (let [node-dbs (:diff-buf-size (.-settings (.-root set)))
+                         set-dbs  (:diff-buf-size (.-settings set))]
+                     (when (and (number? node-dbs) (pos? node-dbs)
+                                (not (pos? (or set-dbs 0)))
+                                (not (b/content-boundary (.-settings set))))
+                       (set! (.-settings set)
+                             (assoc (.-settings set) :diff-buf-size node-dbs))))))
                ;; diff-buf: seed the projection comparator at the root; branch/child propagates it
                ;; down as nodes materialize, so a leaf-parent can project buffered leaves with the
                ;; set's stable comparator. Idempotent; a Leaf root has no buffered children.
+               ;; Seed it when the root carries none; COPY when it already carries a
+               ;; DIFFERENT one. The object in `root` is whatever the storage returned, and a
+               ;; caching storage hands the same object to every set opened at that address,
+               ;; so an unconditional write let the last set to call `-root` decide how every
+               ;; other set's buffered leaves are ordered. The copy is published back into
+               ;; `root`, so a conflicting pair costs one copy per node rather than one per
+               ;; read. This is the ClojureScript half of the JVM fix; it was missing here,
+               ;; leaving the durable data loss live on this runtime alone.
                (when (instance? Branch (.-root set))
-                 (set! (.-_projCmp ^Branch (.-root set)) (.-comparator set)))
+                 (set! (.-root set)
+                       (branch/stamp-proj-cmp (.-root set) (.-comparator set))))
                (.-root set))))
+
+(def $root
+  "Async-capable root accessor: materializes an address-rooted set's root (one
+   restore) and adopts the restored node's settings, exactly as every internal
+   reader does. Public for `org.replikativ.persistent-sorted-set.warm`, whose
+   walk needs the root under BOTH `{:sync? true}` and `{:sync? false}` —
+   `root-node` above is the sync-only diagnostic accessor."
+  -root)
 
 (defn $count
   [^BTSet set {:keys [sync?] :or {sync? true} :as opts}]
@@ -77,9 +150,10 @@
          measure       (when (and measure-ops (every? some? cmeas))
                          (reduce (fn [acc cs] (measure/merge-measure measure-ops acc cs))
                                  (measure/identity-measure measure-ops) cmeas))]
-     (Branch. lvl (arrays/amap node/max-key carr) carr
-              (when addresses-seq (arrays/into-array addresses-seq))
-              subtree-count measure settings nil 0 projcmp))))
+     (branch/with-child-measures!
+       (Branch. lvl (arrays/amap node/max-key carr) carr
+                (when addresses-seq (arrays/into-array addresses-seq))
+                subtree-count measure settings nil 0 projcmp nil false)))))
 
 (defn- mst-children
   "Materialize a branch's children (storage-aware) → (async [children-vec addresses-vec]). Each
@@ -203,6 +277,54 @@
             (first branches)
             (recur (arrays/into-array branches))))))))
 
+;; ---- the root's count after a write --------------------------------------------------
+;; A node that BECOMES the root is not always one that knows its count: the wrap built when
+;; the root splits sums two halves (unknown when their children are on disk), and the single
+;; child promoted when the root collapses is a join, unknown as soon as either joined node
+;; was. Neither needs a walk. A write that changed the set changed it by exactly one element,
+;; so the new root holds the old total +/- 1 — taken from the set's own count, or from the
+;; old root when the set never materialised one. An unknown root count is SERIALIZED
+;; (branch->blob writes it raw) and every later restore starts from it.
+;;
+;; Setting the field is safe here although `branch/$count` deliberately does not cache into
+;; it: that is a WALKED value on a node of unknown history, while this is exact by
+;; construction, and a ClojureScript Branch is never mutated in place afterwards.
+
+(defn- total-before
+  "The set's element count before a write, or -1: its own count, else the old root's."
+  [^BTSet set root]
+  (let [c (.-cnt set)]
+    (if (neg? c) (node/subtree-count root) c)))
+
+(defn- -settings
+  "The settings this set's tree was actually written with. The `settings` field is
+   PROVISIONAL until the root has been read: a lazily restored set starts with what its
+   caller passed, and `-root` adopts the branching factor, boundary and diff-buf budget the
+   stored root carries. An algorithm decision must read them through here, so that no
+   function has to remember to load the root first — `$replace` did not, and its first
+   level-changing replace after a restore without `:boundary` was done in place."
+  [^BTSet set {:keys [sync?] :or {sync? true} :as opts}]
+  (async+sync sync?
+              (async
+               (do (await (-root set opts))
+                   (.-settings set)))))
+
+(defn- with-root-count
+  "`root`, knowing `total` when it is a Branch that did not — as a NEW node. The root being
+   published can be one another version of the set still reaches at its old address (the
+   child a collapse promotes); writing the count into that node would make the other set
+   believe its blob carries it, and `count-census` / `recount` there would skip it."
+  [^Branch root total]
+  (if (and (instance? Branch root) (>= total 0) (neg? (.-subtree-count root)))
+    (Branch. (.-level root) (.slice (.-keys root))
+             (when-some [c (.-children root)] (.slice c))
+             (when-some [a (.-addresses root)] (.slice a))
+             total (.-_measure root) (.-settings root)
+             (when-some [sl (.-_slots root)] (.slice sl))
+             (.-_bufEntries root) (.-_projCmp root)
+             (.-_childMeasures root) (boolean (.-_cmLazy root)))
+    root))
+
 (defn conjoin
   ([^BTSet set key]
    (conjoin set key (.-comparator set) {:sync? true}))
@@ -225,9 +347,11 @@
                         (storage/markFreed (.-storage set) (.-address set)))
                       ;; If count is unknown (-1), keep it unknown; will be computed lazily when needed
                       (let [current-cnt (.-cnt set)
-                            new-cnt (if (neg? current-cnt) -1 (inc current-cnt))]
+                            new-cnt (if (neg? current-cnt) -1 (inc current-cnt))
+                            before  (total-before set root)
+                            root-total (if (neg? before) -1 (inc before))]
                         (if (== (arrays/alength roots) 1)
-                          (BTSet. (arrays/aget roots 0)
+                          (BTSet. (with-root-count (arrays/aget roots 0) root-total)
                                   new-cnt
                                   (.-comparator set)
                                   (.-meta set)
@@ -237,37 +361,12 @@
                                   (.-settings set))
                           (if-let [bd (b/content-boundary (.-settings set))]
                             ;; split-seam (MST): multi-level boundary promotion (≡ JVM growRoot)
-                            (BTSet. (mst-grow-root bd roots (.-settings set) (.-comparator set))
+                            (BTSet. (with-root-count (mst-grow-root bd roots (.-settings set) (.-comparator set)) root-total)
                                     new-cnt (.-comparator set) (.-meta set)
                                     UNINITIALIZED_HASH (.-storage set) nil (.-settings set))
-                            (let [child0 (arrays/aget roots 0)
-                                  lvl    (inc (node/level child0))
-                                ;; Compute subtree count; propagate -1 (unknown) if any child is unknown
-                                  child-counts (map node/subtree-count roots)
-                                  subtree-count (if (every? #(>= % 0) child-counts)
-                                                  (reduce + 0 child-counts)
-                                                  -1)
-                                ;; Compute measure from children if measure-ops available
-                                  measure-ops (:measure (.-settings set))
-                                ;; Only compute root-measure when all children have measure;
-                                ;; otherwise keep nil to allow lazy recomputation
-                                  child-measure (when measure-ops (map node/measure roots))
-                                  root-measure (when (and measure-ops (every? some? child-measure))
-                                                 (reduce (fn [acc cs]
-                                                           (measure/merge-measure measure-ops acc cs))
-                                                         (measure/identity-measure measure-ops)
-                                                         child-measure))]
-                            ;; diff-buf: new root on growth — _bufEntries = 0 (no buffered diff; this
-                            ;; node is always the root ⇒ always written; if later mutated in a transient
-                            ;; batch the first deposit poisons it correctly). Mirrors JVM makeBranchFromChildren.
-                              (BTSet. (Branch. lvl (arrays/amap node/max-key roots) roots nil subtree-count root-measure (.-settings set) nil 0 (.-comparator set))
-                                      new-cnt
-                                      (.-comparator set)
-                                      (.-meta set)
-                                      UNINITIALIZED_HASH
-                                      (.-storage set)
-                                      nil
-                                      (.-settings set)))))))))))))
+                            (BTSet. (branch/promote-root roots (.-settings set) (.-comparator set) root-total)
+                                    new-cnt (.-comparator set) (.-meta set)
+                                    UNINITIALIZED_HASH (.-storage set) nil (.-settings set))))))))))))
 
 (defn $replace
   ([^BTSet set old-key new-key]
@@ -279,7 +378,7 @@
   ([^BTSet set old-key new-key cmp {:keys [sync?] :or {sync? true} :as opts}]
    (async+sync sync?
                (async
-                (let [bd (b/content-boundary (.-settings set))]
+                (let [bd (b/content-boundary (await (-settings set opts)))]
                   (if (and bd (not= (b/-key-level bd old-key) (b/-key-level bd new-key)))
                     ;; split-seam (MST): an in-place replace keeps the tree's boundary structure, which
                     ;; is canonical ONLY when old-key and new-key rise to the same level. When a partial
@@ -333,8 +432,8 @@
   ([^BTSet set key cmp {:keys [sync?] :or {sync? true} :as opts}]
    (async+sync sync?
                (async
-                (let [root (await (-root set opts))
-                      bd   (b/content-boundary (.-settings set))]
+                (let [bd   (b/content-boundary (await (-settings set opts)))
+                      root (await (-root set opts))]
                   (if bd
                     ;; split-seam (MST): sibling-free removeContent + single-child root collapse
                     ;; (≡ JVM disjoin content branch). Storage-aware (await child materialization).
@@ -350,7 +449,9 @@
                                              (recur (await (branch/child r (.-storage set) 0 opts)))
                                              r))
                                 current-cnt (.-cnt set)
-                                new-cnt (if (neg? current-cnt) -1 (dec current-cnt))]
+                                new-cnt (if (neg? current-cnt) -1 (dec current-cnt))
+                                before  (total-before set root)
+                                new-root (with-root-count new-root (if (neg? before) -1 (dec before)))]
                             (BTSet. new-root new-cnt (.-comparator set) (.-meta set)
                                     UNINITIALIZED_HASH (.-storage set) nil (.-settings set))))))
                     ;; count path (unchanged)
@@ -368,7 +469,9 @@
                                            new-root)
                                 ;; If count is unknown (-1), keep it unknown; will be computed lazily when needed
                                 current-cnt (.-cnt set)
-                                new-cnt (if (neg? current-cnt) -1 (dec current-cnt))]
+                                new-cnt (if (neg? current-cnt) -1 (dec current-cnt))
+                                before  (total-before set root)
+                                new-root (with-root-count new-root (if (neg? before) -1 (dec before)))]
                             (BTSet. new-root
                                     new-cnt
                                     (.-comparator set)
@@ -377,6 +480,84 @@
                                     (.-storage set)
                                     nil
                                     (.-settings set))))))))))))
+
+(defn count-census
+  "`{:branches n :unknown m}`: how many branches the tree has and how many of them have no
+   element count. A branch without one is correct but expensive: a count-slice that covers
+   it reads its children. Reads every branch and no leaf."
+  ([^BTSet set] (count-census set {:sync? true}))
+  ([^BTSet set {:keys [sync?] :or {sync? true} :as opts}]
+   (async+sync sync?
+               (async
+                (let [root (await (-root set opts))]
+                  (if (instance? Branch root)
+                    (let [r (await (branch/count-census root (.-storage set) opts))]
+                      {:branches (nth r 0) :unknown (nth r 1)})
+                    {:branches 0 :unknown 0}))))))
+
+(defn measure-census
+  "`{:branches n :unknown m}`: how many branches the tree has and how many of them have no
+   STORED record of their children's measures (written before the record existed). Such
+   a branch is correct but expensive: `get-nth` through it, a `measure-slice` that covers
+   it and a write below it read its children. Reads every branch and no leaf."
+  ([^BTSet set] (measure-census set {:sync? true}))
+  ([^BTSet set {:keys [sync?] :or {sync? true} :as opts}]
+   (async+sync sync?
+               (async
+                (let [root (await (-root set opts))]
+                  (if (and (instance? Branch root) (:measure (.-settings set)))
+                    (let [r (await (branch/measure-census root (.-storage set) opts))]
+                      {:branches (nth r 0) :unknown (nth r 1)})
+                    {:branches 0 :unknown 0}))))))
+
+(defn remeasure
+  "`set` with every branch holding its children's measures and every branch that did not
+   hold them on disk marked to be written: `store` the result and the records are
+   durable. Returns `set` itself when there is nothing to do. Content, order, structure
+   and counts are unchanged.
+
+   A tree heals as it is written -- each write stores the record for the branches on its
+   path -- so this is only for getting it over with. It reads every branch, plus the
+   children of each branch without a record."
+  ([^BTSet set] (remeasure set {:sync? true}))
+  ([^BTSet set {:keys [sync?] :or {sync? true} :as opts}]
+   (async+sync sync?
+               (async
+                (let [root (await (-root set opts))]
+                  (if-not (and (instance? Branch root) (:measure (.-settings set)))
+                    set
+                    (let [nr (await (branch/remeasure root (.-storage set) opts))]
+                      (if (identical? nr root)
+                        set
+                        (do
+                          (when (and (.-storage set) (.-address set))
+                            (storage/markFreed (.-storage set) (.-address set)))
+                          (BTSet. nr (.-cnt set) (.-comparator set) (.-meta set)
+                                  UNINITIALIZED_HASH (.-storage set) nil (.-settings set)))))))))))
+
+(defn recount
+  "`set` with every branch counted and every branch that had no count marked to be
+   written: `store` the result and the counts are durable. Returns `set` itself when there
+   is nothing to do. Content, order and structure are unchanged.
+
+   For trees written before a split or a borrow kept its counts. It reads every branch,
+   plus the leaves of each leaf-parent that has no count, and rewrites each branch without
+   a count and every branch above one."
+  ([^BTSet set] (recount set {:sync? true}))
+  ([^BTSet set {:keys [sync?] :or {sync? true} :as opts}]
+   (async+sync sync?
+               (async
+                (let [root (await (-root set opts))]
+                  (if-not (instance? Branch root)
+                    set
+                    (let [nr (await (branch/recount root (.-storage set) opts))]
+                      (if (identical? nr root)
+                        set
+                        (do
+                          (when (and (.-storage set) (.-address set))
+                            (storage/markFreed (.-storage set) (.-address set)))
+                          (BTSet. nr (.-subtree-count nr) (.-comparator set) (.-meta set)
+                                  UNINITIALIZED_HASH (.-storage set) nil (.-settings set)))))))))))
 
 (defn store
   ([^BTSet set arg]
@@ -408,6 +589,12 @@
                                              (.-storage set)
                                              on-address
                                              opts))))))
+
+(defn diff [a b storage opts]
+  (delta/diff -root a b storage opts))
+
+(defn walk-delta [a b storage on-address opts]
+  (delta/walk-delta -root a b storage on-address opts))
 
 (defn lookup
   [^BTSet set key cmp {:keys [sync?] :or {sync? true} :as opts}]
@@ -464,7 +651,16 @@
         cmp     (if (map? root-address-or-info)
                   (or (:comparator root-address-or-info) compare)
                   (or (:comparator opts) (:cmp opts) compare))
-        settings (select-keys (merge (when (map? root-address-or-info) root-address-or-info) opts) [:branching-factor :measure])]
+        settings (select-keys (merge (when (map? root-address-or-info) root-address-or-info) opts)
+                              ;; :diff-buf-size and :boundary were dropped here. The JVM's
+                              ;; `map->settings` keeps both, so a restored cljs set silently
+                              ;; disagreed with the same call on the JVM: ask for
+                              ;; {:diff-buf-size 256} and get 0. `-root` recovers :boundary
+                              ;; from the root NODE (self-describing), which is why the MST
+                              ;; half never showed; nothing recovers :diff-buf-size, so
+                              ;; freshly created nodes stopped buffering after a restore
+                              ;; while restored ones kept doing it.
+                              [:branching-factor :measure :boundary :diff-buf-size])]
     (BTSet. nil -1 cmp meta UNINITIALIZED_HASH storage address settings)))
 
 #!------------------------------------------------------------------------------
@@ -485,14 +681,22 @@
   ;; with > 2^32 entries is physically impossible). BigInt absorbs the wider path.
   32)
 
-(defn- max-len [^BTSet set]
-  (get (.-settings set) :branching-factor))
+;; These take SETTINGS, not a set. They used to take a `BTSet`, which forced
+;; `from-sorted-array-count` to fabricate a throwaway one just to ask its fanout
+;; (`(BTSet. nil 0 cmp nil nil nil nil settings)`), and would have forced the
+;; streaming builder to do the same before it has a set to speak of.
+(defn- max-len [settings]
+  (get settings :branching-factor))
 
-(defn- min-len [set]
-  (/ (max-len set) 2))
+(defn- min-len [settings]
+  ;; `half`, not `/`: the JVM spells this `_branchingFactor >>> 1`, and plain
+  ;; division yields 256.5 for an odd branching factor where the JVM yields 256.
+  ;; Every fanout decision downstream is then off by half an element on one
+  ;; runtime and not the other.
+  (arrays/half (max-len settings)))
 
-(defn- avg-len [set]
-  (arrays/half (+ (max-len set) (min-len set))))
+(defn- avg-len [settings]
+  (arrays/half (+ (max-len settings) (min-len settings))))
 
 (defn- path-inc [path]
   (+ path (js* "1n")))
@@ -629,7 +833,7 @@
     (== (bit-shift-right path1 (js/BigInt bpl)) (bit-shift-right path2 (js/BigInt bpl)))))
 
 (defn- path-str [set path]
-  (let [ml (js/BigInt (max-len set))]
+  (let [ml (js/BigInt (max-len (.-settings set)))]
     (loop [res ()
            path path]
       (if (not= path (js* "0n"))
@@ -817,17 +1021,28 @@
   (-seek [this key]
     (-seek this key (.-comparator set)))
 
+  ;; Two things were wrong here, and they pulled in opposite directions.
+  ;;
+  ;; The `(nat-int? (cmp current key)) => this` arm made a BACKWARD seek a no-op: positioned
+  ;; at 5000, `(seek it 2500)` returned the iterator unchanged, so the answer began at 5000
+  ;; rather than 2500. That arm is only sound under forward-only semantics; the docstring
+  ;; states the postcondition unconditionally, and `-seek-path` re-descends from the root, so
+  ;; the general answer costs the same O(log n) a forward seek already paid.
+  ;;
+  ;; And the `:else` arm built the new Iter with NO check that `left'` is still before
+  ;; `right`, so seeking past a slice's upper bound emitted elements outside the slice:
+  ;;
+  ;;     (seek (slice s 2500 7500) 9000)   cljs => [9000]   JVM => nil
+  ;;
+  ;; `right` is this Iter's retained end and every other method here guards on it
+  ;; (`-next`, `-chunked-next`, `-reduce` all test `path-lt`); only `-seek` did not.
+  ;; `ReverseIter` already had the mirror guard.
   (-seek [this key cmp]
-    (cond
-      (nil? key)
+    (if (nil? key)
       (throw (js/Error. "seek can't be called with a nil key!"))
-
-      (nat-int? (cmp (arrays/aget keys idx) key))
-      this
-
-      :else
       (when-some [left' (-seek-path set key cmp {:sync? true})]
-        (Iter. set left' right (-keys-for set left' {:sync? true}) (path-get set left' 0)))))
+        (when (path-lt left' right)
+          (Iter. set left' right (-keys-for set left' {:sync? true}) (path-get set left' 0))))))
 
   Object
   (toString [this] (pr-str* this))
@@ -972,19 +1187,20 @@
   (-seek [this key]
     (-seek this key (.-comparator set)))
 
+  ;; Mirror of `Iter -seek` above, for the same two reasons.
+  ;;
+  ;; The `this` arm made a seek back UP a descending iterator a no-op. And `(path-lt right'
+  ;; right)` was not a bound check but a "never move above where you started" restriction:
+  ;; for a ReverseIter, `left` is the retained end (the `to` of `rslice`) and `right` is
+  ;; merely the current position. Keeping `path-lte left right'` preserves the bound; dropping
+  ;; the other restores the same absolute-reposition semantics the ascending side and the JVM
+  ;; now have, so `(-> (rslice s 9999 nil) (seek 5000) (seek 7500))` answers from 7500.
   (-seek [this key cmp]
-    (cond
-      (nil? key)
+    (if (nil? key)
       (throw (js/Error. "seek can't be called with a nil key!"))
-
-      (nat-int? (cmp key (arrays/aget keys idx)))
-      this
-
-      :else
       (let [right' (-prev-path set (-rseek set key cmp {:sync? true}) {:sync? true})]
         (when (and right' (>= right' (js* "0n"))
-                   (path-lte left right')
-                   (path-lt  right' right))
+                   (path-lte left right'))
           (ReverseIter. set left right' (-keys-for set right' {:sync? true}) (path-get set right' 0))))))
 
   Object
@@ -1212,37 +1428,45 @@
                                   (let [idx (binary-search-r cmp keys (- len 2) to)]
                                     (min idx (dec len)))
                                   (dec len))]
-                   (cond
-            ;; Empty range
-                     (> from-idx to-idx)
-                     (measure/identity-measure measure-ops)
+                   ;; A child the range covers ENTIRELY is answered from the branch's own
+                   ;; record of it, without restoring the child: every child strictly
+                   ;; between the two boundary ones, and a boundary one too when the range
+                   ;; is open on that side. So only the two boundary paths are read.
+                   (let [cm    (await (branch/ensure-child-measures node storage measure-ops opts))
+                         whole (fn [i] (when (some? cm) (arrays/aget cm i)))]
+                     (cond
+                       (> from-idx to-idx)
+                       (measure/identity-measure measure-ops)
 
-            ;; Same child, recurse into it
-                     (== from-idx to-idx)
-                     (let [child (await (branch/child node storage from-idx opts))]
-                       (await (measure-slice-node child storage measure-ops from to cmp opts)))
+                       (== from-idx to-idx)
+                       (if (and (nil? from) (nil? to) (some? cm))
+                         (whole from-idx)
+                         (let [child (await (branch/child node storage from-idx opts))]
+                           (await (measure-slice-node child storage measure-ops from to cmp opts))))
 
-            ;; Spans multiple children
-                     :else
-                     (let [;; Measure from partial first child
-                           first-child (await (branch/child node storage from-idx opts))
-                           first-measure (await (measure-slice-node first-child storage measure-ops from nil cmp opts))
-                  ;; Measure from partial last child
-                           last-child  (await (branch/child node storage to-idx opts))
-                           last-measure  (await (measure-slice-node last-child storage measure-ops nil to cmp opts))
-                  ;; Measure from fully contained children in between
-                           middle-measure (loop [i (inc from-idx)
-                                                 acc (measure/identity-measure measure-ops)]
-                                            (if (>= i to-idx)
-                                              acc
-                                              (let [child (await (branch/child node storage i opts))
-                                                    child-measure (or (node/measure child)
-                                                                      (await (node/force-compute-measure child storage measure-ops opts)))]
-                                                (recur (inc i)
-                                                       (measure/merge-measure measure-ops acc child-measure)))))]
-                       (measure/merge-measure measure-ops
-                                              (measure/merge-measure measure-ops first-measure middle-measure)
-                                              last-measure))))))))
+                       :else
+                       (let [first-measure (if (and (nil? from) (some? cm))
+                                             (whole from-idx)
+                                             (let [c (await (branch/child node storage from-idx opts))]
+                                               (await (measure-slice-node c storage measure-ops from nil cmp opts))))
+                             last-measure  (if (and (nil? to) (some? cm))
+                                             (whole to-idx)
+                                             (let [c (await (branch/child node storage to-idx opts))]
+                                               (await (measure-slice-node c storage measure-ops nil to cmp opts))))
+                             middle-measure (loop [i (inc from-idx)
+                                                   acc (measure/identity-measure measure-ops)]
+                                              (if (>= i to-idx)
+                                                acc
+                                                (let [m (if (some? cm)
+                                                          (whole i)
+                                                          (let [child (await (branch/child node storage i opts))]
+                                                            (if (some? (node/measure child))
+                                                              (node/measure child)
+                                                              (await (node/force-compute-measure child storage measure-ops opts)))))]
+                                                  (recur (inc i) (measure/merge-measure measure-ops acc m)))))]
+                         (measure/merge-measure measure-ops
+                                                (measure/merge-measure measure-ops first-measure middle-measure)
+                                                last-measure)))))))))
 
 (defn measure-slice
   "Compute measure for elements in the range [from, to] inclusive.
@@ -1283,46 +1507,8 @@
   ([^BTSet set n {:keys [sync?] :or {sync? true} :as opts}]
    (async+sync sync?
                (async
-                (let [root (await (-root set opts))
-                      measure-ops (:measure (.-settings set))]
-                  (when (nil? measure-ops)
-                    (throw (js/Error. "get-nth requires measure to be configured")))
-                  (when (pos? (node/len root))
-                    (let [root-measure (or (node/measure root)
-                                           (await (node/force-compute-measure root (.-storage set) measure-ops opts)))]
-                      (when root-measure
-                        (let [total-weight (measure/weight measure-ops root-measure)]
-                          (when (and (>= n 0) (< n total-weight))
-                            ;; Navigate tree
-                            (loop [cur-node root
-                                   rank n]
-                              (if (instance? Branch cur-node)
-                            ;; Branch: find child by weight
-                                (let [len (node/len cur-node)
-                                      result (loop [i 0
-                                                    r rank]
-                                               (when (< i len)
-                                                 (let [child (await (branch/child cur-node (.-storage set) i opts))
-                                                       child-measure (or (node/measure child)
-                                                                         (await (node/force-compute-measure child (.-storage set) measure-ops opts)))
-                                                       child-weight (measure/weight measure-ops child-measure)]
-                                                   (if (< r child-weight)
-                                                     [child r]
-                                                     (recur (inc i) (- r child-weight))))))]
-                                  (when result
-                                    (recur (nth result 0) (nth result 1))))
-                            ;; Leaf: iterate keys by weight
-                                (let [keys (.-keys cur-node)
-                                      len (arrays/alength keys)]
-                                  (loop [i 0
-                                         r rank]
-                                    (when (< i len)
-                                      (let [key (arrays/aget keys i)
-                                            key-measure (measure/extract measure-ops key)
-                                            key-weight (measure/weight measure-ops key-measure)]
-                                        (if (< r key-weight)
-                                          [key r]
-                                          (recur (inc i) (- r key-weight)))))))))))))))))))
+                (let [root (await (-root set opts))]
+                  (await (branch/weighted-entry root (.-storage set) (:measure (.-settings set)) n opts)))))))
 
 (defn equivalent?
   [^BTSet set other {:keys [sync?] :or {sync? true} :as opts}]
@@ -1698,7 +1884,13 @@
   (-meta [_] meta)
 
   IEmptyableCollection
-  (-empty [_] (BTSet. (Leaf. (arrays/array) settings nil) 0 comparator meta UNINITIALIZED_HASH nil nil settings))
+  ;; KEEP the storage. This passed `nil` for it, so `(store (empty s))` threw "BTSet/store
+  ;; requires IStorage in second argument" while the JVM twin (which carries `_storage`
+  ;; through) returns an address — the same class of defect already fixed for `compact`, and
+  ;; the same failure shape: a crash on the next write, well away from the `empty` that
+  ;; caused it. The ADDRESS is still dropped, correctly: an empty set shares no nodes with
+  ;; the one it came from, so it has nothing durable to point at until it is stored.
+  (-empty [_] (BTSet. (leaf/empty-leaf settings) 0 comparator meta UNINITIALIZED_HASH storage nil settings))
 
   IEquiv
   (-equiv [this other]
@@ -1762,23 +1954,46 @@
 
 (defn- arr-partition-approx
   "Splits `arr` into arrays of size between min-len and max-len,
-   trying to stick to (min+max)/2"
-  [set arr]
-  (let [chunk-len (avg-len set)
-        min-len   (min-len set)
-        max-len   (max-len set)
+   trying to stick to (min+max)/2.
+
+   The three cases, and their ORDER, are `persistent-sorted-set/split`'s on the
+   JVM. They used to differ, and the difference was not cosmetic: this asked
+   whether `chunk-len + min-len` remained where the JVM asks whether `2*avg`
+   does, and tested `<= max-len` first rather than second. Since
+   `2*avg = min+max > avg+min`, the two disagreed for every remainder in
+   `[avg+min, 2*avg)` — at the default branching factor of 512, measured on both
+   runtimes rather than reasoned about:
+
+       n     JVM              ClojureScript
+       640   [320 320]        [384 256]
+       700   [350 350]        [384 316]
+       767   [383 384]        [384 383]
+
+   Same elements, same settings, different trees. Under content-addressed
+   storage that means different node addresses and so a different merkle root
+   for the same data, so a set built on Node could not share nodes with one
+   built on the JVM — which is the whole point of addressing them by content.
+   Sizes outside that window (512, 513, 768, 900) already agreed, which is why
+   it went unnoticed.
+
+   The `:else` branch recurs where the JVM emits both halves and stops; that is
+   the same partition, because after taking `half rest` the remainder is at most
+   `max-len` and the next iteration takes it whole."
+  [settings arr]
+  (let [chunk-len (avg-len settings)
+        max-len   (max-len settings)
         len       (arrays/alength arr)
         acc       (transient [])]
     (when (pos? len)
       (loop [pos 0]
         (let [rest (- len pos)]
           (cond
-            (<= rest max-len)
-            (conj! acc (.slice arr pos))
-            (>= rest (+ chunk-len min-len))
+            (>= rest (* 2 chunk-len))
             (do
               (conj! acc (.slice arr pos (+ pos chunk-len)))
               (recur (+ pos chunk-len)))
+            (<= rest max-len)
+            (conj! acc (.slice arr pos))
             :else
             (let [piece-len (arrays/half rest)]
               (conj! acc (.slice arr pos (+ pos piece-len)))
@@ -1838,9 +2053,48 @@
           (recur (inc i) (inc i) (conj! out (.slice arr start (inc i))))
           (recur (inc i) start out))))))
 
+;; ---------------------------------------------------------------------------
+;; Supported branching factors — must agree with Settings.MIN_BRANCHING_FACTOR
+;; on the JVM (4) and with `Settings.checkBranchingFactor`'s treatment of an
+;; unset value.
+;;
+;; Below 4 the minimum fill (`bf >>> 1`) is 1, so a branch of length 1 counts as
+;; full, its only child has no sibling to rebalance with, and a removal leaves a
+;; length-0 leaf. The JVM then throws (`maxKey()` reads index -1); ClojureScript
+;; does not — it keeps the empty leaf and starts yielding `nil` ELEMENTS out of a
+;; set whose constructor refuses nil, with `count` disagreeing with `seq`.
+;; Measured, bf 2, one random seed: `count` 41 for 39 real elements, 5 leaves of
+;; length 0, and 11 structural violations reported by `diagnostics/validate`.
+;;
+;; A non-positive or absent value means UNSET and takes the default, matching the
+;; JVM where `Settings()` delegates with 0. Only an explicit 1, 2 or 3 is refused.
+(def ^:const MIN-BRANCHING-FACTOR node/MIN-BRANCHING-FACTOR)
+(def ^:const DEFAULT-BRANCHING-FACTOR node/DEFAULT-BRANCHING-FACTOR)
+(def check-branching-factor node/check-branching-factor)
+
 (defn ^BTSet from-sorted-array
-  [cmp arr _len opts]
-  (let [settings (select-keys opts [:branching-factor :measure :boundary])
+  "Build from the first `len` elements of `arr`.
+
+   `len` used to be ignored outright — the parameter was spelled `_len` and both branches
+   below partitioned the WHOLE array and took the count from `(arrays/alength arr)`. A caller
+   passing a reusable buffer with only its first `len` slots valid got the buffer's stale tail
+   as set members, silently:
+
+       (from-sorted-array compare #js [1 2 3 4 5] 3)
+       JVM  => [1 2 3]      count 3
+       cljs => [1 2 3 4 5]  count 5
+
+   Truncating here rather than threading `len` through both builders keeps the two branches
+   (MST and count) honest by construction — neither can forget it again — and costs one array
+   slice only when the caller actually passed a shorter length."
+  [cmp arr len opts]
+  (let [full     (arrays/alength arr)
+        len      (if (nil? len) full len)
+        _        (when (or (neg? len) (> len full))
+                   (throw (ex-info "from-sorted-array: len out of range"
+                                   {:len len :array-length full})))
+        arr      (if (< len full) (.slice arr 0 len) arr)
+        settings (node/node-settings opts)
         measure-ops (:measure settings)
         storage  (:storage opts)
         bd       (b/content-boundary settings)]
@@ -1852,18 +2106,24 @@
                          (mst-partition bd arr identity 1))]
         (loop [nodes leaves, lvl 1]
           (case (count nodes)
-            0 (BTSet. (Leaf. (arrays/array) settings nil) 0 cmp nil UNINITIALIZED_HASH storage nil settings)
-            1 (BTSet. (first nodes) (arrays/alength arr) cmp nil UNINITIALIZED_HASH storage nil settings)
+            0 (BTSet. (leaf/empty-leaf settings) 0 cmp (:meta opts) UNINITIALIZED_HASH storage nil settings)
+            1 (BTSet. (first nodes) (arrays/alength arr) cmp (:meta opts) UNINITIALIZED_HASH storage nil settings)
             (recur (mapv #(mst-build-branch lvl (array-seq %) settings cmp)
                          (mst-partition bd (arrays/into-array nodes) node/max-key (inc lvl)))
                    (inc lvl)))))
-      (from-sorted-array-count cmp arr _len settings storage measure-ops))))
+      (from-sorted-array-count cmp arr len settings storage measure-ops (:meta opts)))))
 
 (defn- ^BTSet from-sorted-array-count
-  [cmp arr _len settings storage measure-ops]
-  (let [set      (BTSet. nil 0 cmp nil nil nil nil settings)
-        leaves   (->> arr
-                      (arr-partition-approx set)
+  ;; `meta-val` is threaded explicitly: this fn takes `settings` (a select-keys subset), not
+  ;; `opts`, so `:meta` is not reachable here otherwise. Dropping it was the cljs half of the
+  ;; defect fixed on the JVM — `from-sorted-array`/`from-sequential`/`sorted-set` all lost the
+  ;; metadata the wire codec resolves `:pss/storage-id` from.
+  ;; `arr` arrives already truncated to `len` by `from-sorted-array`, so the count taken from
+  ;; `(arrays/alength arr)` below is the caller's length. `len` is kept in the signature only
+  ;; to keep the two call sites symmetric.
+  [cmp arr len settings storage measure-ops meta-val]
+  (let [leaves   (->> arr
+                      (arr-partition-approx settings)
                       (arr-map-inplace #(let [leaf (Leaf. % settings nil)]
                                           ;; Compute measure for leaf if measure-ops available
                                           (when measure-ops
@@ -1872,11 +2132,11 @@
     (loop [current-level leaves
            shift 0]
       (case (count current-level)
-        0 (BTSet. (Leaf. (arrays/array) settings nil) 0 cmp nil UNINITIALIZED_HASH storage nil settings)
-        1 (BTSet. (first current-level) (arrays/alength arr) cmp nil UNINITIALIZED_HASH storage nil settings)
+        0 (BTSet. (Leaf. (arrays/array) settings nil) 0 cmp meta-val UNINITIALIZED_HASH storage nil settings)
+        1 (BTSet. (first current-level) (arrays/alength arr) cmp meta-val UNINITIALIZED_HASH storage nil settings)
         (recur
          (->> current-level
-              (arr-partition-approx set)
+              (arr-partition-approx settings)
               (arr-map-inplace #(let [subtree-count (reduce + 0 (map node/subtree-count %))
                                       ;; Compute measure from children if measure-ops available
                                       measure-ops (:measure settings)
@@ -1890,21 +2150,239 @@
                                                                       (reduced nil)))))
                                                               (measure/identity-measure measure-ops)
                                                               %))]
-                                  (Branch. (inc shift)
-                                           (arrays/amap node/max-key %)
-                                           %
-                                           nil
-                                           subtree-count
-                                           child-measure
+                                  (branch/with-child-measures!
+                                    (Branch. (inc shift)
+                                             (arrays/amap node/max-key %)
+                                             %
+                                             nil
+                                             subtree-count
+                                             child-measure
                                            ;; diff-buf: bulk-built branch — _bufEntries = 0 (no slots,
                                            ;; anchorless ⇒ written wholesale at store). See branch.cljs.
-                                           settings nil 0 cmp))))
+                                             settings nil 0 cmp nil false)))))
          (inc shift))))))
 
 (defn ^BTSet from-sequential [cmp seq opts]
   (when (some nil? seq) (throw (ex-info "PersistentSortedSet cannot store nil" {})))
   (let [arr (-> (into-array seq) (arrays/asort cmp) (sorted-arr-distinct cmp))]
     (from-sorted-array cmp arr (alength arr) opts)))
+
+;; ---------------------------------------------------------------------------
+;; streaming bulk build
+
+;; One per level, as a JS array so the hot loop does no allocation:
+;;   [keys addrs counts measures emitted last-address last-count]
+;; At level 0 `keys` holds raw ELEMENTS and slots 1-3 stay empty.
+;;
+;; JS arrays and not vectors, deliberately. `.splice` and `.push` copy, so the
+;; head handed to a node does not alias what remains. The JVM builder had to
+;; write `(into [] (subvec buf 0 avg))` for exactly this reason — a SubVector
+;; shares its base, and `conj` on one does `base.assocN(end, o)`, so the base
+;; grows without bound and every element ever consumed stays reachable, making
+;; the build silently O(n). ClojureScript's `Subvec` retains identically
+;; (`-conj` is `(-assoc-n v end o)`), so "simplifying" this to vectors would
+;; reintroduce that bug on a second runtime.
+;; The driver's four states, as INTEGERS.
+;;
+;; Keywords with `identical?` would be the obvious spelling and are a trap: it
+;; compiles to `===`, which holds only where the compiler has hoisted keyword
+;; literals into shared constants. That depends on build options — it held in
+;; this project's own `:advanced` build and NOT in datahike's, where every
+;; comparison silently returned false, every iteration fell through to the drain
+;; branch, and an 800-element build produced an empty set with no error. Ints
+;; compare the same way under every optimization setting.
+(def ^:private ^:const SBB-INPUT 0)
+(def ^:private ^:const SBB-PUSH 1)
+(def ^:private ^:const SBB-CUT 2)
+(def ^:private ^:const SBB-DRAIN 3)
+
+(def ^:private ^:const SBB-KEYS 0)
+(def ^:private ^:const SBB-ADDRS 1)
+(def ^:private ^:const SBB-CNTS 2)
+(def ^:private ^:const SBB-MEAS 3)
+(def ^:private ^:const SBB-EMITTED 4)
+(def ^:private ^:const SBB-LAST-ADDR 5)
+(def ^:private ^:const SBB-LAST-CNT 6)
+
+(defn- sbb-level [bufs lvl]
+  (or (aget bufs lvl)
+      (let [lv #js [#js [] #js [] #js [] #js [] 0 nil 0]]
+        (aset bufs lvl lv)
+        lv)))
+
+(defn- ^Leaf sbb-leaf [ks settings measure-ops]
+  (let [leaf (Leaf. ks settings nil)]
+    ;; `{:sync? true}` is right even in the async arm: Leaf/try-compute-measure
+    ;; ignores `storage` entirely, folds the keys and `set!`s the result. No IO.
+    ;; Same call `from-sorted-array-count` makes.
+    (when measure-ops
+      (node/try-compute-measure leaf nil measure-ops {:sync? true}))
+    leaf))
+
+(defn- ^Branch sbb-branch [lvl ks as cs ms settings measure-ops cmp]
+  (let [n    (arrays/alength ks)
+        cnt  (loop [i 0 acc 0]
+               (if (< i n) (recur (inc i) (+ acc (aget cs i))) acc))
+        ;; Folded here rather than by the node, because Branch/try-compute-measure
+        ;; is guarded by `(when (some? children) ...)` — for an address-only
+        ;; branch it returns nil and sets NOTHING. `from-sorted-array-count` and
+        ;; `mst-build-branch` fold the same way; the nil short-circuit is theirs.
+        meas (when measure-ops
+               (loop [i 0 acc (measure/identity-measure measure-ops)]
+                 (if (< i n)
+                   (when-some [m (aget ms i)]
+                     (recur (inc i) (measure/merge-measure measure-ops acc m)))
+                   acc)))]
+    ;; children = nil: the parent holds an ADDRESS and never a child pointer,
+    ;;   which is the whole reason peak memory is O(depth x branching-factor).
+    ;; _bufEntries = 0, not -2: -2 is `branch/from-map`'s LAZY marker for a node
+    ;;   whose slots the storage layer will back-fill. We built this one and it
+    ;;   has no slots, so it is clean and written wholesale.
+    ;; _projCmp = cmp: matches every other bulk-built branch (from-sorted-array-count).
+    ;; the children's measures are in hand (`ms`), so the record costs nothing here
+    (Branch. lvl ks nil as cnt meas settings nil 0 cmp
+             (when (some? meas) (.slice ms 0 n)) false)))
+
+(defn ^BTSet from-sorted-seq
+  "Bulk-build a set from a SORTED, DISTINCT seq, storing every node as it fills.
+
+   The ClojureScript counterpart of the JVM's `from-sorted-seq`, and it builds
+   the SAME tree: same cuts, same levels, same node contents, so a node address
+   means the same thing whichever runtime produced it.
+
+   ## Why this is a push machine and not the JVM's lazy seqs
+
+   The JVM version is `(map (fn [ks] ... store-node! ...) (streaming-split ...))`
+   — IO inside a function literal. partial-cps refuses that outright: `await`
+   inside a `fn` can never suspend, because closures are opaque to the CPS
+   transform. A literal port would not compile in the async arm.
+
+   So `streaming-split`'s lookahead buffer is turned inside out. It asks only
+   whether `2*avg` elements remain, so pushing one element at a time and cutting
+   when a level reaches `2*avg` answers the same question, yields the identical
+   cut sequence, and keeps the identical O(depth x branching-factor) bound —
+   while putting every `node/store` at a statement position inside one `async`
+   block. `async+sync` then emits both arms from this one source.
+
+   A cut hands its entry up by pushing at `lvl+1`, so cascades happen by
+   themselves. That is what a naive 'finish each level, then move up' version
+   gets wrong: it would store every leaf before any branch.
+
+   ## Options
+
+   `:storage` is required — without somewhere to put nodes there is nothing to
+   stream to, and `from-sorted-array` is the right call instead.
+
+   `:flush-fn` is optional, called after each node is stored and AWAITED. The
+   await is the point: it is backpressure, so a caller buffering writes can
+   drain without the buffer growing without bound. Return a value under
+   `{:sync? true}`, a continuation under `{:sync? false}`.
+
+   Input MUST be sorted and distinct under `cmp`; this is checked, because the
+   alternative is a silently corrupt tree."
+  [cmp xs {:keys [sync? storage flush-fn] :or {sync? true} :as opts}]
+  (let [settings    (node/node-settings opts)
+        measure-ops (:measure settings)
+        max-bf      (max-len settings)
+        avg-bf      (avg-len settings)
+        need        (* 2 avg-bf)]
+    ;; Eagerly, outside async+sync, so misuse throws at the CALL SITE in both
+    ;; arms instead of becoming a rejected continuation nobody looks at.
+    (when (nil? storage)
+      (throw (ex-info "from-sorted-seq requires :storage — use from-sorted-array for an in-memory build"
+                      {:type :pss/requires-storage})))
+    (when (b/content-boundary settings)
+      (throw (ex-info "from-sorted-seq does not support content-defined (MST) boundaries"
+                      {:type :pss/unsupported-boundary})))
+    ;; `throw`, not `assert`: :advanced elides asserts in a consumer release, and
+    ;; an elided guard here means a branching factor of 2 spins until it OOMs
+    ;; instead of failing — with avg = 1 every branch gets one child, so a level
+    ;; of k nodes produces k nodes again and the tree grows upward forever. The
+    ;; JVM can afford `assert` here; ClojureScript cannot.
+    (when (< avg-bf 2)
+      (throw (ex-info (str "branching-factor must be >= 4 for a streaming build (got avg fanout "
+                           avg-bf "); a fanout of 1 never reduces the level count")
+                      {:type :pss/branching-factor-too-small :avg avg-bf})))
+    (async+sync
+     sync?
+     (async
+      (let [bufs #js []]
+        ;; `cond` + `identical?` rather than `case`: `if` is unambiguously
+        ;; inverted by partial-cps, so the state machine cannot depend on how
+        ;; cljs `case` expands inside a CPS'd loop.
+        (loop [s (seq xs), prev nil, seen? false
+               op SBB-INPUT, lvl 0, width 0, k nil, addr nil, cnt 0, meas nil]
+          (cond
+            ;; ---- pull one element, checking the input contract as we go ----
+            (== op SBB-INPUT)
+            (if (nil? s)
+              (recur s prev seen? SBB-DRAIN 0 0 nil nil 0 nil)
+              (let [x (first s)]
+                (when (nil? x)
+                  (throw (ex-info "PersistentSortedSet cannot store nil" {:type :pss/nil-key})))
+                (when (and seen? (>= 0 (cmp x prev)))
+                  (throw (ex-info (str "from-sorted-seq requires strictly ascending input; "
+                                       (pr-str prev) " was followed by " (pr-str x))
+                                  {:type :pss/unsorted :prev prev :next x})))
+                (recur (next s) x true SBB-PUSH 0 0 x nil 0 nil)))
+
+            ;; ---- append at `lvl`; a full level owes a cut of exactly `avg` ----
+            (== op SBB-PUSH)
+            (let [lv (sbb-level bufs lvl)]
+              (.push (aget lv SBB-KEYS) k)
+              (when (pos? lvl)
+                (.push (aget lv SBB-ADDRS) addr)
+                (.push (aget lv SBB-CNTS) cnt)
+                (.push (aget lv SBB-MEAS) meas))
+              (if (>= (arrays/alength (aget lv SBB-KEYS)) need)
+                (recur s prev seen? SBB-CUT lvl avg-bf nil nil 0 nil)
+                (recur s prev seen? SBB-INPUT 0 0 nil nil 0 nil)))
+
+            ;; ---- the ONE IO site: build the node, store it, hand its entry up ----
+            (== op SBB-CUT)
+            (let [lv   (sbb-level bufs lvl)
+                  hks  (.splice (aget lv SBB-KEYS) 0 width)
+                  node (if (zero? lvl)
+                         (sbb-leaf hks settings measure-ops)
+                         (sbb-branch lvl hks
+                                     (.splice (aget lv SBB-ADDRS) 0 width)
+                                     (.splice (aget lv SBB-CNTS) 0 width)
+                                     (.splice (aget lv SBB-MEAS) 0 width)
+                                     settings measure-ops cmp))
+                  a    (await (node/store node storage opts))
+                  _    (when flush-fn (await (flush-fn)))
+                  c    (node/subtree-count node)]
+              (aset lv SBB-EMITTED (inc (aget lv SBB-EMITTED)))
+              (aset lv SBB-LAST-ADDR a)
+              (aset lv SBB-LAST-CNT c)
+              (recur s prev seen? SBB-PUSH (inc lvl) 0
+                     (node/max-key node) a c (node/measure node)))
+
+            ;; ---- input exhausted: finish levels bottom-up ----
+            ;; A level that ends having emitted exactly ONE node is the root.
+            :else
+            (let [lv (sbb-level bufs lvl)
+                  n  (arrays/alength (aget lv SBB-KEYS))]
+              (cond
+                ;; streaming-split's two terminal cases, in its order. `half`,
+                ;; not `quot`, to match arr-partition-approx exactly.
+                (pos? n)
+                (recur s prev seen? SBB-CUT lvl (if (<= n max-bf) n (arrays/half n)) nil nil 0 nil)
+
+                (zero? (aget lv SBB-EMITTED))
+                (BTSet. (Leaf. (arrays/array) settings nil) 0 cmp (:meta opts)
+                        UNINITIALIZED_HASH storage nil settings)
+
+                (== 1 (aget lv SBB-EMITTED))
+                ;; Address-rooted, exactly as a restore is: the root loads on
+                ;; first access. `cnt` is exact, so `count` never has to walk —
+                ;; an address-rooted set with cnt -1 restores the whole tree on
+                ;; the first `count`.
+                (BTSet. nil (aget lv SBB-LAST-CNT) cmp (:meta opts)
+                        UNINITIALIZED_HASH storage (aget lv SBB-LAST-ADDR) settings)
+
+                :else
+                (recur s prev seen? SBB-DRAIN (inc lvl) 0 nil nil 0 nil))))))))))
 
 (defn ^BTSet from-opts
   "Create a set with options map containing:
@@ -1913,8 +2391,8 @@
    - :measure  Measure implementation (IMeasure protocol)
    - :meta     Metadata"
   [opts]
-  (let [settings (select-keys opts [:branching-factor :measure :boundary])]
-    (BTSet. (Leaf. (arrays/array) settings nil) 0 (or (:comparator opts) (:cmp opts) compare)
+  (let [settings (node/node-settings opts)]
+    (BTSet. (leaf/empty-leaf settings) 0 (or (:comparator opts) (:cmp opts) compare)
             (:meta opts) UNINITIALIZED_HASH (:storage opts) nil settings)))
 
 (defn ^BTSet sorted-set-by
@@ -1922,4 +2400,3 @@
    (from-opts {:comparator cmp}))
   ([cmp & keys]
    (from-sequential cmp keys {})))
-
