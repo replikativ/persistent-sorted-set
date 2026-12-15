@@ -271,6 +271,12 @@ ClojureScript also supports durable storage. The `IStorage` interface works the 
 `store`/`restore` return promises/async values, so it integrates with IndexedDB, remote storage
 APIs, and other async backends. Async-aware operations take a `:sync?` option.
 
+For forward scans, await `achunk-next` from
+`org.replikativ.persistent-sorted-set.btset` once per leaf. It returns
+`[keys start end next]` or `nil` on exhaustion. Read the array from `start`
+inclusive to `end` exclusive, then continue with `next` if present. Treat
+the array as read-only. A bounded range can start or end inside a leaf.
+
 Every stored branch records the measure of each of its children, and its own measure is the
 fold of that record. A write therefore keeps the aggregate without reading anything beyond
 its path, whatever the measure is (nothing is subtracted, so min/max need no special case),
