@@ -1130,13 +1130,13 @@
            (set! (.-idx this) (path-get set left 0)))
          (let [keys  (.-keys this)
                start (.-idx this)
-               end   (if (path-same-leaf set left right)
-                       ;; right is in the same node (exclusive bound)
-                       (path-get set right 0)
-                       ;; right is in a different node
-                       (arrays/alength keys))
-               last-path (path-set set left 0 (dec (arrays/alength keys)))
-               next-path (await (-next-path set last-path {:sync? false}))]
+               final? (path-same-leaf set left right)
+               end (if final? (path-get set right 0) (arrays/alength keys))
+               ;; The exclusive upper bound already ends this chunk. Avoid
+               ;; walking the tree again just to discard the successor.
+               next-path (when-not final?
+                           (await (-next-path set (path-set set left 0 (dec end))
+                                              {:sync? false})))]
            [keys start end
             (when (and next-path (path-lt next-path right))
               (AsyncSeq. set next-path right nil nil))]))))))
