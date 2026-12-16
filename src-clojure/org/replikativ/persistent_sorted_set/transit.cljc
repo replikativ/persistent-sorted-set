@@ -34,10 +34,10 @@
    handlers rely on non-scalar map keys. `:msgpack` and the `:json-verbose` modes do not have
    this constraint. Nothing in the PSS blob itself is affected."
   (:require [cognitect.transit :as transit]
-            [org.replikativ.persistent-sorted-set.impl.nodes :as nodes])
-  #?(:cljs (:require [org.replikativ.persistent-sorted-set.leaf :refer [Leaf]]
-                     [org.replikativ.persistent-sorted-set.branch :refer [Branch]]
-                     [org.replikativ.persistent-sorted-set.btset :refer [BTSet]]))
+            [org.replikativ.persistent-sorted-set.impl.nodes :as nodes]
+            #?@(:cljs [[org.replikativ.persistent-sorted-set.leaf :refer [Leaf]]
+                       [org.replikativ.persistent-sorted-set.branch :refer [Branch]]
+                       [org.replikativ.persistent-sorted-set.btset :refer [BTSet]]]))
   #?(:clj (:import [org.replikativ.persistent_sorted_set Leaf Branch PersistentSortedSet])))
 
 (def ^:const leaf-tag   nodes/leaf-tag)

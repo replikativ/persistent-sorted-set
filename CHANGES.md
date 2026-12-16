@@ -1,5 +1,10 @@
 # Unreleased
 
+- **`org.replikativ.persistent-sorted-set.transit` compiles on Clojurific.** Its `ns` form
+  had a second, ClojureScript-only `(:require ...)`. Stock ClojureScript merges the two;
+  Clojurific accepts one per namespace. The ClojureScript libspecs now splice into the one
+  `:require`, as `fressian` already does.
+
 - **Warming works on Jolt, and `root-address` and `storage` are public on every runtime.**
   `warm!` and `warm-trees!` walk Jolt's portable nodes with the same primitives as
   ClojureScript, restoring each wave synchronously. `(root-address s)` is the address a set's
