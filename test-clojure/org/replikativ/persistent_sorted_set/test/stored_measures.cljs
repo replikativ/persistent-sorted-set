@@ -19,7 +19,7 @@
    The storage here writes `nodes/node->blob`, the projection every real format writes, so
    what round-trips is what a consumer's codec carries."
   (:require [cljs.test :as test :refer-macros [deftest testing is async]]
-            [is.simm.partial-cps.async :refer [await] :refer-macros [async] :rename {async cps}]
+            [is.simm.partial-cps.async :as pcps :refer [await] :include-macros true]
             [org.replikativ.persistent-sorted-set :as s]
             [org.replikativ.persistent-sorted-set.boundary :as boundary]
             [org.replikativ.persistent-sorted-set.branch :as branch :refer [Branch]]
@@ -68,11 +68,11 @@
   (store [_ node opts]
     (let [addr (random-uuid)]
       (swap! *disk assoc addr (nodes/node->blob node))
-      (if (false? (:sync? opts)) (cps addr) addr)))
+      (if (false? (:sync? opts)) (pcps/async addr) addr)))
   (restore [_ addr opts]
     (swap! *reads inc)
     (let [n (restore-blob ctx (get @*disk addr))]
-      (if (false? (:sync? opts)) (cps n) n)))
+      (if (false? (:sync? opts)) (pcps/async n) n)))
   (accessed [_ _] nil)
   (delete [_ _] nil)
   (markFreed [_ _] nil)
@@ -340,7 +340,7 @@
 
 (deftest the-async-path-keeps-the-record-too
   (async done
-         ((cps
+         ((pcps/async
            (let [a {:sync? false}
                  n 400
                  {:keys [st o addr]} (built stat-ops 4 0 nil n)
