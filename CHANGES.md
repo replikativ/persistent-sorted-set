@@ -1,9 +1,15 @@
 # Unreleased
 
+- **partial-cps 0.1.82: async traversal and restores run on Clojurific.** A step that the
+  code calling it dropped inside a running trampoline was lost (partial-cps#25), which
+  stopped the async suites under Clojurific, and an `async` block calling a compiler macro
+  that returns its own form, such as Clojurific's `get-in`, overflowed the stack while
+  compiling (partial-cps#26).
+
 - **`org.replikativ.persistent-sorted-set.transit` compiles on Clojurific.** Its `ns` form
-  had a second, ClojureScript-only `(:require ...)`. Stock ClojureScript merges the two;
-  Clojurific accepts one per namespace. The ClojureScript libspecs now splice into the one
-  `:require`, as `fressian` already does.
+  had a second, ClojureScript-only `(:require ...)`. Only shadow-cljs accepts that; the
+  ClojureScript compiler and Clojurific take one per namespace. The ClojureScript libspecs
+  now splice into the one `:require`, as `fressian` already does.
 
 - **Warming works on Jolt, and `root-address` and `storage` are public on every runtime.**
   `warm!` and `warm-trees!` walk Jolt's portable nodes with the same primitives as
