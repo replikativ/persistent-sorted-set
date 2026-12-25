@@ -78,6 +78,27 @@
           (str "a 1% key range must warm a small fraction: narrow="
                (:fetched narrow) " full=" (:fetched full))))))
 
+(defn- covered
+  "Reads of a scan alone, of a warm with `opts`, and of both."
+  [fx opts scan]
+  (let [count-reads (fn [f] (reset! u/*stats {:reads 0 :writes 0 :accessed 0}) (f) (reads))
+        warm! #(warm/warm! % (merge {:sync? true :depth :with-leaves :budget 100000} opts))]
+    [(count-reads #(scan (cold-sync fx)))
+     (count-reads #(warm! (cold-sync fx)))
+     (count-reads #(let [s (cold-sync fx)] (warm! s) (scan s)))]))
+
+(deftest sync-warm-covers-its-scan
+  (let [fx   (build! 1000 8)
+        tens (fn [a b] (compare (quot a 10) (quot b 10)))
+        far  [999 3 500 77 501 5000 -1 77]
+        same? (fn [opts scan] (let [r (covered fx opts scan)] (is (apply = r) (pr-str opts r))))]
+    (doseq [to (range 100 180)]
+      (same? {:from 100 :to to} #(dorun (s/slice % 100 to))))
+    (same? {:from 500 :to 500 :cmp tens} #(is (= (range 500 510) (s/slice % 500 500 tens))))
+    (same? {:keys far} #(doseq [k far] (dorun (s/slice % k k))))
+    (same? {:keys far :cmp tens} #(doseq [k far] (dorun (s/slice % k k tens))))
+    (is (zero? (:fetched (warm/warm! (cold-sync fx) {:sync? true :keys []}))))))
+
 ;; ---------------------------------------------------------------------------
 ;; async arm — the one this platform exists for
 
@@ -120,6 +141,20 @@
 (deftest async-budget-is-a-hard-ceiling
   (test/async done
               ((async-budget-and-width)
+               (fn [_] (done))
+               (fn [err] (is (nil? err)) (js/console.error err) (done)))))
+
+(defn- async-keys []
+  (async
+   (let [fx (build! 2000 8)
+         r  (await (warm/warm! (cold-async fx) {:sync? false :depth :with-leaves :keys [3 1500 1501]}))
+         one (await (warm/warm! (cold-async fx) {:sync? false :depth :with-leaves :keys [3]}))]
+     (is (= (:height r) (:rounds r)))
+     (is (< (:fetched one) (:fetched r) (* 3 (:fetched one))) "1500 and 1501 share their path"))))
+
+(deftest async-warm-of-keys
+  (test/async done
+              ((async-keys)
                (fn [_] (done))
                (fn [err] (is (nil? err)) (js/console.error err) (done)))))
 
