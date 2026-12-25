@@ -46,6 +46,22 @@
    index permutations) must derive bounds with its own machinery and never let
    callers hand them in raw.
 
+   `:keys` scopes it to many places at once: a join that is about to look up a
+   few hundred scattered keys warms the paths to them in one walk, and a node
+   that several keys share is fetched once.
+
+   `:cmp` replaces the tree's comparator for the search, as `slice` allows. It
+   has to agree with the tree's order but may be coarser. With one that compares
+   a prefix only, a key covers everything that starts with it. The scan a warm is
+   for should use the same comparator, or it reads other nodes than were warmed.
+
+   The walk covers every node that a `slice` with these bounds reads. That
+   includes the leaf after a range which ends with its leaf: the scan has to look
+   there to know that it is done.
+
+   A warm is never needed for a right answer. What it did not fetch, or what the
+   cache has dropped since, a scan restores when it gets there.
+
    ## Multiple trees, one budget
 
    `warm-trees!` interleaves several trees round-robin at the level of
@@ -128,27 +144,36 @@
      :cljs (node/level n)))
 
 (defn- child-bounds
-  "Inclusive child-index bounds of `node`, intersected with [from to] (nil =
-   unbounded). A branch's `keys[i]` is the MAX key of child i, so the leftmost
-   index whose key is >= the probe names the child that could contain it, for
-   both ends of the range."
+  "Inclusive bounds of the child indices of `node` that a scan of [from to] (nil =
+   unbounded) reads. A branch's `keys[i]` is the MAX key of child i, so the first
+   index whose key is not below `from` names the child it starts in, and the
+   first index whose key is above `to` the child it ends in."
   [node cmp from to]
   #?(:jolt
      (let [ks  (.-keys node)
            lst (dec (alength ks))]
-       [(if from (min (max 0 (util/binary-search-l cmp ks lst from)) lst) 0)
-        (if to   (min (max 0 (util/binary-search-l cmp ks lst to)) lst) lst)])
+       [(if from (min (util/binary-search-l cmp ks lst from) lst) 0)
+        (if to   (min (util/binary-search-r cmp ks lst to) lst) lst)])
      :clj
      (let [^ANode node node
            ^Comparator cmp cmp
            lst (dec (.len node))]
-       [(if from (min (max 0 (.searchFirst node from cmp)) lst) 0)
-        (if to   (min (max 0 (.searchFirst node to cmp)) lst) lst)])
+       [(if from (min (.searchFirst node from cmp) lst) 0)
+        (if to   (min (inc (.searchLast node to cmp)) lst) lst)])
      :cljs
      (let [ks  (.-keys node)
            lst (dec (arrays/alength ks))]
-       [(if from (min (max 0 (util/binary-search-l cmp ks lst from)) lst) 0)
-        (if to   (min (max 0 (util/binary-search-l cmp ks lst to)) lst) lst)])))
+       [(if from (min (util/binary-search-l cmp ks lst from) lst) 0)
+        (if to   (min (util/binary-search-r cmp ks lst to) lst) lst)])))
+
+(defn- child-ranges
+  "Which children of `node` do the `ranges` reach? A sorted map from child index
+   to the ranges that reach it, so a child that several share appears once."
+  [node cmp ranges]
+  (reduce (fn [m [from to :as r]]
+            (let [[lo hi] (child-bounds node cmp from to)]
+              (reduce (fn [m i] (assoc m i (conj (get m i []) r))) m (range lo (inc hi)))))
+          (sorted-map) ranges))
 
 (defn- child-address [node i]
   #?(:jolt (branch/address node i)
@@ -167,7 +192,7 @@
       A per-call pool rather than a shared one: nothing to own, nothing to shut
       down on a failure path, and a warm is not hot enough for churn to matter."
      [reqs width _opts]
-     (let [^ExecutorService pool (Executors/newFixedThreadPool (int (max 1 width)))]
+     (let [^ExecutorService pool (Executors/newFixedThreadPool (int (max 1 (min width (count reqs)))))]
        (try
          (->> reqs
               (mapv (fn [{:keys [^IStorage storage addr]}]
@@ -297,37 +322,45 @@
                     (group-by :key))]
     (vec (round-robin
           (for [[_ es] groups]
-            (for [{:keys [node from to cmp] :as e} es
-                  :let  [[lo hi] (child-bounds node cmp from to)]
-                  i     (range lo (inc hi))
+            (for [{:keys [node ranges cmp] :as e} es
+                  [i rs] (child-ranges node cmp ranges)
                   :let  [a (child-address node i)]
                   :when (some? a)]
-              (assoc e :addr a :node nil)))))))
+              (assoc e :addr a :node nil :ranges rs)))))))
 
 (defn- final-report [fetched by-level rounds per-key height left exhausted? clamped? t0]
   {:fetched fetched :by-level by-level :rounds rounds :by-index per-key
    :height height :budget-left left :budget-exhausted? exhausted?
    :budget-clamped? clamped? :ms (elapsed-ms t0)})
 
+(defn- ranges-of
+  "The ranges to warm in one tree. No `:keys` at all means the range from `:from`
+   to `:to`, an empty collection of them means nothing."
+  [{:keys [from to] :as tree}]
+  (if-some [ks (:keys tree)]
+    (mapv (fn [k] [k k]) ks)
+    [[from to]]))
+
 #?(:jolt
    (defn- root-entry
      "A walk entry for one tree, or nil when there is nothing to walk."
-     [k pset from to]
+     [{k :key pset :set cmp :cmp :as tree}]
      (let [storage (pss/storage pset)
            root    (when (or storage (.-root pset)) (pss/root-node pset))]
        (when (and root storage)
-         {:key k :node root :storage storage :cmp (.-comparator pset)
-          :from from :to to})))
+         {:key k :node root :storage storage :cmp (or cmp (.-comparator pset))
+          :ranges (ranges-of tree)})))
    :clj
    (defn- root-entry
      "A walk entry for one tree, or nil when there is nothing to walk.
       `.root` restores from the stored address if it is not already in hand."
-     [k ^PersistentSortedSet pset from to]
-     (let [storage (.-_storage pset)
+     [{k :key pset :set cmp :cmp :as tree}]
+     (let [^PersistentSortedSet pset pset
+           storage (.-_storage pset)
            root    (.root pset)]
        (when (and root storage)
-         {:key k :node root :storage storage :cmp (.comparator pset)
-          :from from :to to}))))
+         {:key k :node root :storage storage :cmp (or cmp (.comparator pset))
+          :ranges (ranges-of tree)}))))
 
 #?(:clj
    (defn- warm-loop!
@@ -401,9 +434,10 @@
 (defn warm-trees!
   "One breadth-first walk across SEVERAL trees, sharing one budget round-robin.
 
-   `trees` is a seq of {:key label :set pss-set :from key :to key} — `:from`/
-   `:to` optional, in each tree's own key order. Options: `:depth`, `:budget`,
-   `:width`, `:cache-size`, and on ClojureScript `:sync?`.
+   `trees` is a seq of {:key label :set pss-set}, optionally with a range `:from`
+   `:to` or a collection `:keys` instead, in each tree's own key order, and `:cmp`
+   to search by. Options: `:depth`, `:budget`, `:width`, `:cache-size`, and on
+   ClojureScript `:sync?`.
 
    Returns the report (see the ns docstring); on ClojureScript with
    `:sync? false`, a partial-cps expression resolving to it."
@@ -413,9 +447,7 @@
        (when (false? sync?)
          (throw (IllegalArgumentException.
                  "warm-trees!: :sync? false is supported on ClojureScript only; run the (synchronous) walk in your own thread.")))
-       (let [entries (keep (fn [{:keys [key set from to]}]
-                             (root-entry key set from to))
-                           trees)]
+       (let [entries (keep root-entry trees)]
          (if (seq entries)
            (warm-loop! entries opts)
            (final-report 0 [] 0 {} 0 (:budget opts default-budget) false false (now-ns)))))
@@ -430,20 +462,20 @@
                       (if (seq acc)
                         (await (warm-loop! acc opts))
                         (final-report 0 [] 0 {} 0 (:budget opts default-budget) false false (now-ns)))
-                      (let [{:keys [key set from to]} (first ts)
+                      (let [{:keys [key set cmp] :as tree} (first ts)
                             root (await (btset/$root set opts))
                             st   (.-storage set)]
                         (recur (cond-> acc
                                  (and root st)
                                  (conj {:key key :node root :storage st
-                                        :cmp (.-comparator set)
-                                        :from from :to to}))
+                                        :cmp (or cmp (.-comparator set))
+                                        :ranges (ranges-of tree)}))
                                (next ts)))))))))
 
 (defn warm!
   "Breadth-first warm of ONE tree. `(warm! set opts)` =
-   `(warm-trees! [{:key :tree :set set :from (:from opts) :to (:to opts)}] opts)`
-   — see `warm-trees!` for options and the report."
+   `(warm-trees! [(assoc opts :set set)] opts)` — see `warm-trees!` for options and
+   the report."
   ([set] (warm! set {}))
-  ([set {:keys [from to key] :or {key :tree} :as opts}]
-   (warm-trees! [{:key key :set set :from from :to to}] opts)))
+  ([set opts]
+   (warm-trees! [(merge {:key :tree} (select-keys opts [:key :from :to :keys :cmp]) {:set set})] opts)))

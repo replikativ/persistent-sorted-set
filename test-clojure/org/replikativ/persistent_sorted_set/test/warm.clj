@@ -103,6 +103,54 @@
             (is (= before (reads))
                 "and pays zero reads — the warm covered exactly its range")))))))
 
+(defn- covers?
+  "Does a warm with `opts` fetch exactly the nodes that `scan` reads?"
+  [[disk addr settings] opts scan]
+  (let [alone (st/with-stats (scan (first (cold disk addr settings))) (reads))]
+    (st/with-stats
+      (let [[s _] (cold disk addr settings)
+            r     (warm/warm! s (merge {:depth :with-leaves :budget 100000} opts))
+            warmed (reads)]
+        (scan s)
+        (= [alone alone alone] [(inc (:fetched r)) warmed (reads)])))))
+
+(deftest a-range-ends-where-its-scan-ends
+  (let [tree (stored 1000 8)]
+    ;; for some of these the range ends with its leaf, and the scan looks into the next one
+    (doseq [to (range 100 180)]
+      (is (covers? tree {:from 100 :to to} #(count (set/slice % 100 to))) to))
+    (is (covers? tree {:from 990 :to 2000} #(count (set/slice % 990 2000))))
+    (is (covers? tree {:from -5 :to -1} #(count (set/slice % -5 -1))))))
+
+(deftest a-coarser-comparator-widens-the-keys
+  (let [tree (stored 2000 8)
+        tens (fn [a b] (compare (quot a 10) (quot b 10)))]
+    (is (covers? tree {:from 500 :to 500 :cmp tens} #(is (= (range 500 510) (set/slice % 500 500 tens)))))
+    (testing "everything is equal"
+      (let [same (constantly 0)]
+        (is (covers? tree {:from 0 :to 0 :cmp same} #(is (= 2000 (count (vec (set/slice % 0 0 same)))))))))))
+
+(deftest keys-are-warmed-in-one-walk
+  (let [tree (stored 4000 8)
+        look (fn [ks] (fn [s] (doseq [k ks] (dorun (set/slice s k k)))))
+        near (range 1000 1040)
+        far  [3999 3 1500 77 1501 5000 -1 77]]
+    (doseq [ks [near far [] [12]]]
+      (is (if (seq ks) (covers? tree {:keys ks} (look ks)) (zero? (:fetched (warm/warm! (first (apply cold tree)) {:keys ks}))))
+          (pr-str ks)))
+    (testing "keys that are prefixes"
+      (let [tens (fn [a b] (compare (quot a 10) (quot b 10)))]
+        (is (covers? tree {:keys far :cmp tens} (fn [s] (doseq [k far] (dorun (set/slice s k k tens))))))))
+    (testing "a budget holds for keys as well"
+      (is (= 5 (:fetched (warm/warm! (first (apply cold tree)) {:keys far :depth :with-leaves :budget 5})))))
+    (testing "each tree has its own keys"
+      (let [r (warm/warm-trees! [{:key :a :set (first (apply cold tree)) :keys [1]}
+                                 {:key :b :set (first (apply cold tree)) :keys []}
+                                 {:key :c :set (first (apply cold tree)) :keys [1 3000]}]
+                                {:depth :with-leaves})]
+        (is (= #{:a :c} (set (keys (:by-index r)))))
+        (is (< (:a (:by-index r)) (:c (:by-index r))))))))
+
 (deftest several-trees-share-one-budget-fairly
   (let [[disk-a addr-a settings] (stored 2000 8)
         [disk-b addr-b _]        (stored 2000 8)]

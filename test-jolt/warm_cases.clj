@@ -94,6 +94,21 @@
     (is (= (range 100 141) (seq (s/slice t 100 140))))
     (is (= (inc (:fetched warmed)) @misses))))
 
+(deftest keys-and-comparators-cover-their-scans
+  (let [tree (stored 2000)
+        tens (fn [a b] (compare (quot a 10) (quot b 10)))
+        covered (fn [opts scan]
+                  (let [[t misses] (cold tree)]
+                    (warm/warm! t (merge {:depth :with-leaves :budget 100000} opts))
+                    (let [before @misses] (scan t) (is (= before @misses) (pr-str opts)))))
+        far [1999 3 500 77 501 5000]]
+    ;; for some of these the range ends with its leaf, and the slice looks into the next one
+    (doseq [to (range 100 140)]
+      (covered {:from 100 :to to} #(dorun (s/slice % 100 to))))
+    (covered {:from 500 :to 500 :cmp tens} #(is (= (range 500 510) (seq (s/slice % 500 500 tens)))))
+    (covered {:keys far} #(doseq [k far] (dorun (s/slice % k k))))
+    (is (zero? (:fetched (warm/warm! (first (cold tree)) {:keys []}))))))
+
 (deftest several-trees-share-one-budget
   (let [[a _] (cold (stored 2000))
         [b _] (cold (stored 2000))

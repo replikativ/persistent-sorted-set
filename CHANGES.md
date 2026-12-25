@@ -1,5 +1,12 @@
 # Unreleased
 
+- **`warm!` takes a set of keys and a comparator, and covers the end of a range.**
+  `:keys` warms the paths to many keys in one walk, for a join that is about to look
+  them up. `:cmp` replaces the tree's comparator for the search, as in `slice`, so one
+  that compares a prefix covers everything with that prefix. A range that ended exactly
+  with its leaf left the next leaf cold, though the scan has to look there: a warm now
+  fetches exactly the nodes that a `slice` with the same bounds reads.
+
 - **partial-cps 0.1.82: async traversal and restores run on Clojurific.** A step that the
   code calling it dropped inside a running trampoline was lost (partial-cps#25), which
   stopped the async suites under Clojurific, and an `async` block calling a compiler macro
