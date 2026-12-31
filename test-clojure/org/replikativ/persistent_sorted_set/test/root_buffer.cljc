@@ -83,6 +83,27 @@
         (testing "there is nothing left to do"
           (is (identical? again (set/unbuffer again))))))))
 
+;; The branches below a root that holds their changes are still as they were before the store.
+;; Sets that share them can each be stored, and one may turn out not to be kept.
+(deftest storing-a-set-leaves-the-nodes-it-shares-as-they-are
+  (doseq [reopen? [false true]
+          [kind other] {"without its buffered changes" set/unbuffer
+                        "with one more element"        #(conj % 3999)}]
+    (testing (str kind ", reopen? " reopen?)
+      (let [st    (disk)
+            base  (into (empty-set st 16) (range 0 4000 2))
+            _     (set/store base st)
+            s     (reduce conj base (range 1 4000 100))
+            addr  (set/store s st {:root-buffer 1000})
+            s     (if reopen? (cold addr st 16) s)
+            _     (vec s)
+            kept  @(:*disk st)
+            _     (set/store (other s) st {:root-buffer 0})]
+        (reset! (:*disk st) kept)
+        (let [s' (conj s 5)]
+          (is (= (vec s') (vec (cold (set/store s' st {:root-buffer 0}) st 16)))))
+        (is (= (vec s) (vec (cold (set/store (set/unbuffer s) st {:root-buffer 0}) st 16))))))))
+
 (deftest a-set-with-nothing-buffered-is-itself
   (let [st (disk)]
     (doseq [s [(empty-set st 16) (into (empty-set st 16) (range 5)) (into (empty-set st 16) (range 500))]]
@@ -122,6 +143,43 @@
 
 (deftest rounds-of-both-keep-every-version
   (let [r (tc/quick-check #?(:clj 300 :cljs 60) rounds-hold)]
+    (is (:pass? r) (pr-str (select-keys r [:shrunk :seed])))))
+
+(def ^:private gen-forks
+  "Each stores a change of some version stored before, in one of the ways, and may be dropped."
+  (gen/vector (gen/tuple gen/nat
+                         (gen/vector (gen/tuple (gen/elements [:+ :+ :-]) (gen/choose 0 1500)) 0 30)
+                         (gen/elements [nil 0 5 40 100000 100000 :unbuffer])
+                         (gen/elements [:keep :keep :drop]))
+              1 15))
+
+(def ^:private forks-hold
+  (prop/for-all [start (gen/vector (gen/choose 0 1500) 0 800)
+                 forks gen-forks]
+                (let [st    (disk)
+                      model (into (sorted-set) start)
+                      s     (into (empty-set st 16) start)]
+                  (loop [versions [[s model (set/store s st)]], [[n ops mode fate] & more] forks]
+                    (let [[s model] (nth versions (mod n (count versions)))
+                          before    @(:*disk st)
+                          s         (if (= :unbuffer mode) (set/unbuffer s) (change s ops))
+                          model     (if (= :unbuffer mode) model (change model ops))
+                          addr      (case mode
+                                      nil       (set/store s st)
+                                      :unbuffer (set/store s st {:root-buffer 0})
+                                      (set/store s st {:root-buffer mode}))
+                          kept      (conj versions [s model addr])
+                          reads?    (fn [[s m a]] (= (seq m) (seq s) (seq (cold a st 16))))]
+                      (cond (not (every? reads? kept)) false
+                            (= :drop fate) (do (reset! (:*disk st) before)
+                                               (if (every? reads? versions)
+                                                 (if (seq more) (recur versions more) true)
+                                                 false))
+                            (seq more) (recur kept more)
+                            :else true))))))
+
+(deftest versions-that-share-nodes-do-not-depend-on-each-other
+  (let [r (tc/quick-check #?(:clj 300 :cljs 60) forks-hold)]
     (is (:pass? r) (pr-str (select-keys r [:shrunk :seed])))))
 
 (deftest without-buffering-the-option-changes-nothing

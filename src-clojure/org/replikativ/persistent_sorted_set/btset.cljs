@@ -569,7 +569,8 @@
                  (let [root (await (-root set opts))
                        ;; A copy, because storing settles a node in place and other versions
                        ;; hold this one.
-                       copy (when (instance? Branch root) (branch/unsettled-copy root))]
+                       copy (when (and (instance? Branch root) (not (zero? (branch/buf-entries root))))
+                              (branch/unsettled-copy root))]
                    (if (nil? copy)
                      set
                      (do

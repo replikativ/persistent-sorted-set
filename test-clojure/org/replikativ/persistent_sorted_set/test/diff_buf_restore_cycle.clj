@@ -143,8 +143,8 @@
     (let [r (cycle-once 8000 64 128 0 8 48)]
       (is (= "java.lang.IllegalStateException" (:threw r))
           (str "expected a refusal, got " (pr-str r)))
-      (is (re-find #"installSlots" (str (:at r)))
-          "refused where the incoherence is first visible")))
+      (is (re-find #"bufferedForm" (str (:at r)))
+          "refused where the incoherence is first visible: when the change would be lost")))
   (testing "the converse — a set that declares NO budget over nodes that carry
             one — is the REALIZABLE direction (a blob knows its budget, a caller
             restoring without opts does not) and must keep working, via root()'s

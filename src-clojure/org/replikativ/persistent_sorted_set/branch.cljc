@@ -742,7 +742,7 @@
   (let [be (:buf-entries sl)]
     (if (nil? be) (diff-size (:diff sl) child-level) be)))
 
-(defn- buf-entries
+(defn buf-entries
   "This branch's subtree buffered-diff size in entries (mirrors JVM bufEntries()). Resolves a
   restored node's LAZY (-2) value from its slots once (IO-free — the diffs are already in
   memory), caches it, then returns; -1 (must-write) passes through. O(1) once resolved."
@@ -1822,19 +1822,52 @@
                                          :diff    (if leaf? (leaf-diff->storage (:diff sl)) (:diff sl))
                                          :max-key (arrays/aget (.-keys node) i)})))))))))
 
-#?(:cljs
-   (defn unsettled-copy
-     "`node` with per-child arrays of its own, which `store` writes into, if it holds buffered
-      changes, else nil."
-     [^Branch node]
-     (when-not (zero? (buf-entries node))
-       (let [copy (js/Object.assign (js/Object.create (js/Object.getPrototypeOf node)) node)
-             own  (fn [arr] (when (some? arr) (arrays/aclone arr)))]
-         (set! (.-_salt copy) nil)
-         (write-field! copy :children (own (read-field node :children)))
-         (write-field! copy :addresses (own (read-field node :addresses)))
-         (write-field! copy :_slots (own (read-field node :_slots)))
-         copy))))
+(defn- copy-with [^Branch node children addresses slots]
+  (->Branch (.-level node) (.-keys node) children addresses
+            (read-field node :subtree-count) (read-field node :_measure) (.-settings node)
+            slots (read-field node :_bufEntries) (read-field node :_projCmp)
+            (read-field node :_childMeasures) (read-field node :_cmLazy)))
+
+(defn- own [arr] (when (some? arr) (arrays/aclone arr)))
+
+(defn unsettled-copy
+  "A copy of `node` with per-child arrays of its own, which `store` writes into. For a node that
+  versions stored before hold too."
+  [^Branch node]
+  (copy-with node (own (read-field node :children)) (own (read-field node :addresses)) (own (read-field node :_slots))))
+
+(defn- buffered-form
+  "`node` as a restore of its stored node with the buffered changes gives it: its addresses name
+  stored nodes, and its slots hold what differs. For a child whose changes its parent buffers.
+  Mirrors JVM bufferedForm, which says why."
+  [storage ^Branch node {:keys [sync?] :or {sync? true} :as opts}]
+  (async+sync sync?
+              (async
+               (let [len (arrays/alength (.-keys node))
+                     addresses (or (own (read-field node :addresses)) (arrays/make-array len))
+                     children (own (read-field node :children))
+                     slots (own (read-field node :_slots))]
+                 (loop [i 0, changed? false]
+                   (if (< i len)
+                     (if (some? (aget addresses i))
+                       (recur (inc i) changed?)
+                       (let [sl (when slots (aget slots i))]
+                         (when (nil? (:anchor sl))
+                           ;; Its parent could not have buffered it: the change of this child is nowhere.
+                           (throw (ex-info (str "diff-buf: a branch to be buffered in its parent has a changed child "
+                                                "without a buffered difference. The storage must reconstruct a node "
+                                                "with the :diff-buf-size of the set.")
+                                           {:diff-buf-size (:diff-buf-size (.-settings node))})))
+                         (aset addresses i (:anchor sl))
+                         (when (instance? Branch (aget children i))
+                           (let [b (await (buffered-form storage (aget children i) opts))]
+                             (aset children i b)
+                             (when (nil? (:diff sl))
+                               (aset slots i (assoc sl
+                                                    :diff (await (assemble-nested storage b opts))
+                                                    :buf-entries (slot-be sl (dec (.-level node))))))))
+                         (recur (inc i) true)))
+                     (if changed? (copy-with node children addresses slots) node)))))))
 
 (defn store
   [^Branch this storage {:keys [sync? root-buffer] :or {sync? true} :as opts}]
@@ -1909,6 +1942,13 @@
                                    [emb (conj wl i)]))
                                [(:pass classified) (:wl classified)]
                                (sort-by :sz (:buf classified)))
+                       _ (loop [is (seq (remove (set flushed) (map :i (:buf classified))))]
+                           (when is
+                             (let [i  (first is)
+                                   cs (read-field this :children)]
+                               (when (instance? Branch (aget cs i))
+                                 (aset cs i (await (buffered-form storage (aget cs i) opts))))
+                               (recur (next is)))))
                        ;; D3: the merge/borrow arms (`concat-slots`, `merge`, `merge-split`)
                        ;; concatenate two nodes' slot arrays without re-checking the budget, so the
                        ;; passthrough total alone can start above B — and Pass 2, which only ever
@@ -1942,7 +1982,11 @@
                                  ;; :ref-type strong, soft AND weak, so this is a fallback rather
                                  ;; than a read in practice.
                                  c  (or (when-some [cs (read-field this :children)] (aget cs i))
-                                        (await (child this storage i opts)))]
+                                        (await (child this storage i opts)))
+                                 ;; A copy, because storing settles a branch in place and versions
+                                 ;; that were stored before hold this one.
+                                 c  (if (instance? Branch c) (unsettled-copy c) c)]
+                             (when-some [cs (read-field this :children)] (aset cs i c))
                              (storage/markFreed storage (aget addrs i))
                              (aset addrs i (await (node/store c storage opts)))
                              (aset slots i nil)

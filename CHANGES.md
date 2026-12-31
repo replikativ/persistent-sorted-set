@@ -7,6 +7,14 @@
   `{:root-buffer 0}` then writes a tree without any buffered change. Not on Jolt, which does
   not buffer changes.
 
+- **Storing a set no longer changes versions it shares branches with.** With `:diff-buf-size`
+  above 0, a branch whose changes its parent buffers is not written, and it stayed in memory
+  without the addresses of the nodes below it. A set made from that version shared the branch,
+  and storing the set filled the addresses in. If its nodes were then given up, for example
+  because the root was never published, the older version named nodes that do not exist, and
+  the next set stored from it could not be read. A buffered branch now gets the form it has
+  after a restore, and `store` writes a copy of one that an older version holds.
+
 - **A storage can keep a value with each node it stores.** `impl.nodes/with-salt` gives a
   copy of a node that carries it and `impl.nodes/salt` reads it. It is written into the blob
   as `:salt` by all three codecs and is there again on the restored node. For a storage whose
