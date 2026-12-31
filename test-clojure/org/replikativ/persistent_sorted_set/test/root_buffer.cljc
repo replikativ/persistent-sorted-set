@@ -101,24 +101,24 @@
 (def ^:private rounds-hold
   (prop/for-all [start (gen/vector (gen/choose 0 1500) 0 800)
                  rounds gen-rounds]
-    (let [st (disk)]
-      (loop [s (into (empty-set st 16) start), model (into (sorted-set) start), older []
-             [[ops buffer mode reopen?] & rounds'] rounds]
-        (let [s      (change s ops)
-              model  (change model ops)
-              buffer (if (= :unbuffer mode) 0 buffer)
-              addr   (set/store s st {:root-buffer buffer})
-              s      (if (= :unbuffer mode) (set/unbuffer s) s)
-              addr   (if (= :unbuffer mode) (set/store s st {:root-buffer 0}) addr)
-              [root & below] (blobs st addr)
-              ok?    (and (= (seq model) (seq s) (seq (cold addr st 16)))
-                          (= (count model) (count (cold addr st 16)))
-                          (not-any? :slots below)
-                          (or (= :keep mode) (nil? (:slots root)))
-                          (every? (fn [[a m]] (= (seq m) (seq (cold a st 16)))) older))]
-          (cond (not ok?) false
-                (seq rounds') (recur (if reopen? (cold addr st 16) s) model (conj older [addr model]) rounds')
-                :else true))))))
+                (let [st (disk)]
+                  (loop [s (into (empty-set st 16) start), model (into (sorted-set) start), older []
+                         [[ops buffer mode reopen?] & rounds'] rounds]
+                    (let [s      (change s ops)
+                          model  (change model ops)
+                          buffer (if (= :unbuffer mode) 0 buffer)
+                          addr   (set/store s st {:root-buffer buffer})
+                          s      (if (= :unbuffer mode) (set/unbuffer s) s)
+                          addr   (if (= :unbuffer mode) (set/store s st {:root-buffer 0}) addr)
+                          [root & below] (blobs st addr)
+                          ok?    (and (= (seq model) (seq s) (seq (cold addr st 16)))
+                                      (= (count model) (count (cold addr st 16)))
+                                      (not-any? :slots below)
+                                      (or (= :keep mode) (nil? (:slots root)))
+                                      (every? (fn [[a m]] (= (seq m) (seq (cold a st 16)))) older))]
+                      (cond (not ok?) false
+                            (seq rounds') (recur (if reopen? (cold addr st 16) s) model (conj older [addr model]) rounds')
+                            :else true))))))
 
 (deftest rounds-of-both-keep-every-version
   (let [r (tc/quick-check #?(:clj 300 :cljs 60) rounds-hold)]
