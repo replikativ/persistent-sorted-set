@@ -656,11 +656,32 @@
 (defn store
   "Store each not-yet-stored node by calling IStorage::store and remembering
    returned address. Incremental, won’t store same node twice on subsequent calls.
-   Returns root address. Remember it and use it for restore"
+   Returns root address. Remember it and use it for restore
+
+   With `:diff-buf-size` a stored branch can hold changes of its children instead of having
+   them written, up to that many. `{:root-buffer n}` changes where they are held, for this
+   call: up to `n` in the root and none in the branches below it. A storage that keeps the
+   root elsewhere, say as a difference to an earlier one, then writes no other node for most
+   changes, and `{:root-buffer 0}` writes a tree without any buffered change. A set that is
+   stored already is not stored again; see `unbuffer`."
   ([^PersistentSortedSet set]
    (.store set))
-  ([^PersistentSortedSet set ^IStorage storage]
-   (.store set storage)))
+  ([^PersistentSortedSet set arg]
+   ;; A storage can be a record, so a map as well.
+   (if (or (nil? arg) (instance? IStorage arg))
+     (.store set ^IStorage arg)
+     (store set (.-_storage set) arg)))
+  ([^PersistentSortedSet set ^IStorage storage {:keys [root-buffer]}]
+   (if root-buffer
+     (.storeWithRootBuffer set storage (int (min root-buffer Integer/MAX_VALUE)))
+     (.store set storage))))
+
+(defn unbuffer
+  "`set`, to be stored again when its stored root holds buffered changes, else `set` itself.
+   `(store (unbuffer set) {:root-buffer 0})` writes a tree without any. The content is the
+   same, and a branch holding buffered changes below the root keeps them."
+  [^PersistentSortedSet set]
+  (.unbuffer set))
 
 (defn settings [^PersistentSortedSet set]
   (settings->map (.-_settings set)))

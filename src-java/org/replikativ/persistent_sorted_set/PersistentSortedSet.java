@@ -458,6 +458,20 @@ public class PersistentSortedSet<Key, Address> extends APersistentSortedSet<Key,
   }
 
   /**
+   * This set, to be stored again if its stored root holds buffered changes: a stored set is
+   * not stored a second time. Returns `this` when the root holds none, or is not stored.
+   */
+  public PersistentSortedSet unbuffer() {
+    if (editable()) throw new IllegalStateException("unbuffer: not on a transient; call persistent! first");
+    if (_address == null) return this;
+    final ANode root = root();
+    if (!(root instanceof Branch) || ((Branch) root).bufEntries() == 0) return this;
+    if (_storage != null) _storage.markFreed(_address);
+    // A copy, because storing settles a node in place and other versions hold this one.
+    return new PersistentSortedSet(_meta, _cmp, null, _storage, root.withSalt(null), _count, _settings, _version + 1);
+  }
+
+  /**
    * `{branches, branches stored without their children's measures}`. A branch without them
    * answers correctly, but a write through it, a positional lookup and a measure over a
    * range first read its children. Zeros for a set without an IMeasure.
@@ -774,6 +788,20 @@ public class PersistentSortedSet<Key, Address> extends APersistentSortedSet<Key,
   }
 
   public Address store() {
+    return store(-1);
+  }
+
+  /**
+   * Stores what is not stored yet, with every buffered change in the root: it keeps up to
+   * `rootBuffer` of them and the branches below it none. See `store` in the Clojure API.
+   */
+  public Address storeWithRootBuffer(IStorage<Key, Address> storage, int rootBuffer) {
+    if (rootBuffer < 0) throw new IllegalArgumentException("rootBuffer must not be negative");
+    _storage = storage;
+    return store(rootBuffer);
+  }
+
+  private Address store(int rootBuffer) {
     assert _storage != null;
 
     if (_address == null) {
@@ -784,7 +812,7 @@ public class PersistentSortedSet<Key, Address> extends APersistentSortedSet<Key,
             "PersistentSortedSet cannot be stored: it has no address and its root reference "
             + "was cleared. `_address == null` must imply a strongly-held root (see markDirty).");
       }
-      address(root.store(_storage));
+      address(rootBuffer < 0 ? root.store(_storage) : root.store(_storage, rootBuffer, 0));
       _root = _settings.makeReference(root);
     }
 

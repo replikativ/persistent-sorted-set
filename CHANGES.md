@@ -1,5 +1,12 @@
 # Unreleased
 
+- **`store` can hold all buffered changes in the root.** `(store set {:root-buffer n})` keeps
+  up to `n` changes in the root and none in the branches below it, whatever `:diff-buf-size`
+  is. A storage that writes the root as a difference to an earlier one then writes no other
+  node for most commits. `(unbuffer set)` lets a stored set be stored again, and
+  `{:root-buffer 0}` then writes a tree without any buffered change. Not on Jolt, which does
+  not buffer changes.
+
 - **A storage can keep a value with each node it stores.** `impl.nodes/with-salt` gives a
   copy of a node that carries it and `impl.nodes/salt` reads it. It is written into the blob
   as `:salt` by all three codecs and is there again on the restored node. For a storage whose

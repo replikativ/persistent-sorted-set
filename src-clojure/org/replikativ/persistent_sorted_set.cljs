@@ -377,10 +377,27 @@
    and async calls must be used with async storage.
 
    returns address by default
-   returns continuation yeilding address when {:sync? false}"
+   returns continuation yeilding address when {:sync? false}
+
+   With `:diff-buf-size` a stored branch can hold changes of its children instead of having
+   them written, up to that many. `:root-buffer n` in `opts` changes where they are held, for
+   this call: up to `n` in the root and none in the branches below it. A storage that keeps
+   the root elsewhere, say as a difference to an earlier one, then writes no other node for
+   most changes, and `:root-buffer 0` writes a tree without any buffered change. A set that
+   is stored already is not stored again; see `unbuffer`."
   ([^BTSet set] (btset/store set {:sync? true}))
   ([^BTSet set arg] (btset/store set arg))
   ([^BTSet set storage opts] (btset/store set storage opts)))
+
+(defn unbuffer
+  "`set`, to be stored again when its stored root holds buffered changes, else `set` itself.
+   `(store (unbuffer set) {:root-buffer 0})` writes a tree without any. The content is the
+   same, and a branch holding buffered changes below the root keeps them.
+
+   Returns the set by default, a continuation yielding it when `{:sync? false}`: the root
+   may have to be read."
+  ([^BTSet set] (btset/unbuffer set {:sync? true}))
+  ([^BTSet set opts] (btset/unbuffer set opts)))
 
 (defn diff
   "Keys added and removed between two sets that SHARE STRUCTURE.

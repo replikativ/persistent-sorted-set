@@ -267,6 +267,15 @@ public abstract class ANode<Key, Address> {
   public abstract String str(IStorage storage, int lvl);
   public abstract void walkAddresses(IStorage storage, IFn onAddress);
   public abstract Address store(IStorage<Key, Address> storage);
+
+  /**
+   * As `store(storage)`, but this node may keep up to `buffer` changes to its children in
+   * itself, and each branch written below it up to `bufferBelow`, whatever the settings say.
+   * Without effect on a leaf, and where the settings switch buffering off.
+   */
+  Address store(IStorage<Key, Address> storage, int buffer, int bufferBelow) {
+    return store(storage);
+  }
   public abstract void toString(StringBuilder sb, Address address, String indent);
 
   protected static int newLen(int len, Settings settings) {

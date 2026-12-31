@@ -1822,8 +1822,22 @@
                                          :diff    (if leaf? (leaf-diff->storage (:diff sl)) (:diff sl))
                                          :max-key (arrays/aget (.-keys node) i)})))))))))
 
+#?(:cljs
+   (defn unsettled-copy
+     "`node` with per-child arrays of its own, which `store` writes into, if it holds buffered
+      changes, else nil."
+     [^Branch node]
+     (when-not (zero? (buf-entries node))
+       (let [copy (js/Object.assign (js/Object.create (js/Object.getPrototypeOf node)) node)
+             own  (fn [arr] (when (some? arr) (arrays/aclone arr)))]
+         (set! (.-_salt copy) nil)
+         (write-field! copy :children (own (read-field node :children)))
+         (write-field! copy :addresses (own (read-field node :addresses)))
+         (write-field! copy :_slots (own (read-field node :_slots)))
+         copy))))
+
 (defn store
-  [^Branch this storage {:keys [sync?] :or {sync? true} :as opts}]
+  [^Branch this storage {:keys [sync? root-buffer] :or {sync? true} :as opts}]
   (ensure-addresses this)
   (async+sync sync?
               (async
@@ -1850,7 +1864,8 @@
                  (let [_      (refresh-marker-slots! this)   ; see the fn: detect a settled child
                        addrs  (read-field this :addresses)
                        slots  (read-field this :_slots)
-                       budget (or (:diff-buf-size (.-settings this)) 0)
+                       budget (or root-buffer (:diff-buf-size (.-settings this)) 0)
+                       opts   (cond-> opts root-buffer (assoc :root-buffer 0))   ; for the branches below
                        len    (arrays/alength (.-keys this))
                        level  (.-level this)
                        ;; Pass 1: account clean passthrough; classify dirty children. Both are O(1)
