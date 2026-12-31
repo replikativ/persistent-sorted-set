@@ -1,5 +1,13 @@
 # Unreleased
 
+- **A storage can keep a value with each node it stores.** `impl.nodes/with-salt` gives a
+  copy of a node that carries it and `impl.nodes/salt` reads it. It is written into the blob
+  as `:salt` by all three codecs and is there again on the restored node. For a storage whose
+  addresses are a hash of the node together with a random value: a node that is stored again
+  elsewhere, or checked, needs the value its address was made from. It is not content, so
+  `node->map` and `node->identity` are unchanged, and so is every blob without one. No node
+  made by an operation has it. Not on Jolt.
+
 - **`warm!` takes a set of keys and a comparator, and covers the end of a range.**
   `:keys` warms the paths to many keys in one walk, for a join that is about to look
   them up. `:cmp` replaces the tree's comparator for the search, as in `slice`, so one

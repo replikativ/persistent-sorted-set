@@ -35,6 +35,13 @@ public class Leaf<Key, Address> extends ANode<Key, Address> implements ISubtreeC
   }
 
   @Override
+  public Leaf<Key, Address> withSalt(Object salt) {
+    final Leaf<Key, Address> copy = new Leaf<>(_len, _keys, _measure, _settings);
+    copy._salt = salt;
+    return copy;
+  }
+
+  @Override
   public Object tryComputeMeasure(IStorage storage) {
     // For leaves, try and force are the same - just compute from keys
     IMeasure measureOps = _settings.measure();

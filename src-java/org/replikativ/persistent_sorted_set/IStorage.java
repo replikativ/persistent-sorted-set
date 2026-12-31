@@ -81,8 +81,8 @@ public interface IStorage<Key, Address> {
      * content-hash collision above cannot happen. It is NOT thereby safe: see the diff-buf
      * paragraph below, which was measured entirely on random UUIDs. An earlier version of
      * this sentence said such a store "is not affected" and that "a freed one is dead
-     * forever"; both are false. Both regimes exist in practice — datahike's `gen-address`
-     * is a content hash under `:crypto-hash?` and a `squuid` otherwise.
+     * forever"; both are false. Both regimes exist in practice. A hash over the
+     * node and a random value, see `impl.nodes/with-salt`, is a fresh address too.
      *
      * ── DIFF-BUF: the stream is only sound for a LINEAR history ──────────────────────────
      *
@@ -147,7 +147,7 @@ public interface IStorage<Key, Address> {
      * here can go on to publish it as live: a free is reported at MUTATION time (the old
      * root address is handed over inside `cons`/`disjoin`, before `store` has decided any
      * new addresses), and a commit that ends holding the content it started with hashes
-     * back to the address it just superseded. Measured in datahike under `:crypto-hash?`,
+     * back to the address it just superseded. Measured in datahike 0.8 under `:crypto-hash?`,
      * one entity transacted and then retracted at bf 8: 6 of 39 reachable addresses were on
      * the freed list. The cheap enforcement is at the storage: publishing an address makes
      * it live, so a write should cancel any pending free of that address.

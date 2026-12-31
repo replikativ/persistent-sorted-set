@@ -489,6 +489,13 @@
               (.-settings base) slots -2 proj-cmp
               (projected-measures base slots) (boolean (read-field base :_cmLazy)))))
 
+(defn- carry-salt
+  "`copy` with the salt of `base`, for a copy that is still the node that is stored. See
+   `impl.nodes/with-salt`."
+  [base copy]
+  #?(:cljs (when (some? (.-_salt ^js base)) (set! (.-_salt ^js copy) (.-_salt ^js base))))
+  copy)
+
 (defn with-proj-cmp
   "A copy of `base` that projects under `proj-cmp` instead of its own `_projCmp`.
 
@@ -525,15 +532,16 @@
                                    (some? (arrays/aget kids i)))
                           (aset out i (arrays/aget kids i))))
                       out))]
-    (->Branch (.-level base) (arrays/aclone ks) kid-copy addr-copy
-              (read-field base :subtree-count) (read-field base :_measure) (.-settings base)
-              (read-field base :_slots) (read-field base :_bufEntries) proj-cmp
+    (carry-salt base
+                (->Branch (.-level base) (arrays/aclone ks) kid-copy addr-copy
+                          (read-field base :subtree-count) (read-field base :_measure) (.-settings base)
+                          (read-field base :_slots) (read-field base :_bufEntries) proj-cmp
              ;; Without buffered edits the projection comparator touches nothing and the
              ;; record stands. With them, a comparator that orders ties differently replays
              ;; a buffered leaf in another order, and an order-sensitive measure with it:
              ;; the copy starts unknown and refills.
-              (when (nil? (read-field base :_slots)) (read-field base :_childMeasures))
-              (boolean (read-field base :_cmLazy)))))
+                          (when (nil? (read-field base :_slots)) (read-field base :_childMeasures))
+                          (boolean (read-field base :_cmLazy))))))
 
 (defn stamp-proj-cmp
   "Seed `node`'s projection comparator, or return a COPY when it already carries a different

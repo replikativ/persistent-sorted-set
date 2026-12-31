@@ -19,6 +19,12 @@ public abstract class ANode<Key, Address> {
   // Null if measure is not configured in settings.
   public Object _measure;
 
+  // A value the storage keeps with a STORED node, in its blob; null for every other node.
+  // For a storage whose addresses are a hash of the node together with a random value.
+  // The tree never reads it. A node made from this one by an operation does not have it,
+  // see `withSalt`.
+  public Object _salt;
+
   public ANode(int len, Key[] keys, Settings settings) {
     assert keys.length >= len;
 
@@ -57,6 +63,13 @@ public abstract class ANode<Key, Address> {
    * Used for explicit user queries where O(n) traversal is acceptable.
    */
   public abstract Object forceComputeMeasure(IStorage storage);
+
+  /**
+   * This node carrying `salt`, as a NEW node that shares the content. For `IStorage.store`:
+   * the node it is given can be reachable from two versions of a set, each of which stores
+   * it, so the value must not be written into the node itself.
+   */
+  public abstract ANode<Key, Address> withSalt(Object salt);
 
   public int len() {
     return _len;

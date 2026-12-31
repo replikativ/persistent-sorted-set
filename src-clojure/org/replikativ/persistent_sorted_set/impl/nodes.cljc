@@ -17,8 +17,9 @@
 
      SERIALIZED (in the blob):  keys / addresses / level / subtree-count /
                                 measure-VALUE / slots, the node's own
-                                `:branching-factor` + `:diff-buf-size`, and
-                                (non-SOFT) `:ref-type`.
+                                `:branching-factor` + `:diff-buf-size`,
+                                (non-SOFT) `:ref-type`, and the `:salt` a storage
+                                gave the node.
      RESOLVED AT READ (runtime): the IStorage (live), the comparator (fn), the
                                 measure-OPS (fn), the leaf-processor (fn).
 
@@ -133,9 +134,8 @@
    sharing are lost exactly where they are wanted.
 
    Both real consumers already avoid this, independently, which is the strongest evidence the
-   old advice was the bug: datahike hashes `[addresses (canon slots)]` for a Branch and the
-   element vector for a Leaf; stratum hashes the address vector and the leaf's chunk keys.
-   `node->identity` is that subset, named."
+   old advice was the bug: datahike leaves the measures out of what it hashes, stratum hashes
+   the address vector and the leaf's chunk keys. `node->identity` is that subset, named."
   [node]
   (if-java-tree
      ;; `vec` the keys/addresses: the raw trimmed Java List isn't hash-coercible (hasch) and differs
@@ -249,11 +249,46 @@
                              (assoc acc k (strip-slot-caches entry)))
                            (empty slots) slots))))))
 
+(defn salt
+  "The value the storage keeps with this stored node, or nil. See `with-salt`."
+  [node]
+  #?(:jolt nil
+     :default (if-java-tree (.-_salt ^ANode node) (.-_salt node))))
+
+(defn with-salt
+  "`node` carrying `salt`, as a new node that shares the content.
+
+   For a storage whose addresses are a hash of the node together with a random value: it
+   makes the value in `store`, keeps this node instead of the one it was given, and finds
+   the value again on a restored node. `salt` travels in the blob, so the codec in use has to
+   be able to write it. It is not content: neither `node->map` nor `node->identity` has it,
+   and a node made from this one by `conj` or `disj` does not either.
+
+   A copy, because the node `store` is given can be reachable from two versions of a set, each
+   of which stores it. It shares the arrays of the original, so of a transient's node it is
+   as short-lived as that: like any stored node, it stands once no transient edits it.
+
+   Not on Jolt."
+  [node salt]
+  #?(:jolt (throw (ex-info "Node salts are not supported on Jolt." {:type ::salt-unsupported}))
+     :default
+     (if-java-tree
+      (.withSalt ^ANode node salt)
+      (let [copy (js/Object.assign (js/Object.create (js/Object.getPrototypeOf node)) node)]
+        (set! (.-_salt copy) salt)
+        copy))))
+
 (defn node->blob
   "What every format actually writes for a node: the content projection PLUS the node's own
-   branching-factor/diff-buf-size/ref-type, so a read self-describes."
+   branching-factor/diff-buf-size/ref-type, so a read self-describes, and its `salt` if it has
+   one."
   [node]
-  (merge (node->map node) (node-config node)))
+  (let [s (salt node)]
+    (cond-> (merge (node->map node) (node-config node))
+      (some? s) (assoc :salt s))))
+
+(defn- restore-salt [node blob]
+  (if (some? (:salt blob)) (with-salt node (:salt blob)) node))
 
 (defn branch?
   "Does this node serialize as a branch? Format modules need this to pick a tag."
@@ -326,33 +361,35 @@
   [ctx blob]
   (let [{:keys [keys measure]} blob
         settings (blob-settings ctx blob)]
-    (if-java-tree (let [l (Leaf. ^List keys ^Settings settings)]
-                    (when (some? measure) (set! (.-_measure ^ANode l) measure))
-                    l)
-                  (leaf/->Leaf (to-array keys) settings measure))))
+    (-> (if-java-tree (let [l (Leaf. ^List keys ^Settings settings)]
+                        (when (some? measure) (set! (.-_measure ^ANode l) measure))
+                        l)
+                      (leaf/->Leaf (to-array keys) settings measure))
+        (restore-salt blob))))
 
 (defn blob->branch
   "Reconstruct a Branch from its blob, re-attaching diff-buf slots. `ctx` from `reader-context`."
   [ctx blob]
   (let [{:keys [level keys addresses subtree-count measure child-measures slots]} blob
         settings (blob-settings ctx blob)]
-    (if-java-tree (let [b (Branch. (int level) ^List keys ^List addresses ^Settings settings)]
-                    (set! (.-_subtreeCount b) (long (or subtree-count -1)))
-                    (when (some? measure) (set! (.-_measure ^ANode b) measure))
+    (-> (if-java-tree (let [b (Branch. (int level) ^List keys ^List addresses ^Settings settings)]
+                        (set! (.-_subtreeCount b) (long (or subtree-count -1)))
+                        (when (some? measure) (set! (.-_measure ^ANode b) measure))
               ;; Only an array that fits: one of another length is not this node's.
-                    (when (and (some? child-measures) (= (count child-measures) (count keys)))
-                      (set! (.-_childMeasures b) (object-array child-measures)))
-                    (when slots (attach-slots! b addresses slots))
-                    b)
-                  (let [node (branch/from-map {:level         level
-                                               :keys          (to-array keys)
-                                               :addresses     (to-array addresses)
-                                               :subtree-count subtree-count
-                                               :measure       measure
-                                               :child-measures child-measures
-                                               :settings      settings})]
-                    (when slots (attach-slots! node addresses slots))
-                    node))))
+                        (when (and (some? child-measures) (= (count child-measures) (count keys)))
+                          (set! (.-_childMeasures b) (object-array child-measures)))
+                        (when slots (attach-slots! b addresses slots))
+                        b)
+                      (let [node (branch/from-map {:level         level
+                                                   :keys          (to-array keys)
+                                                   :addresses     (to-array addresses)
+                                                   :subtree-count subtree-count
+                                                   :measure       measure
+                                                   :child-measures child-measures
+                                                   :settings      settings})]
+                        (when slots (attach-slots! node addresses slots))
+                        node))
+        (restore-salt blob))))
 
 ;; ---------------------------------------------------------------------------
 ;; Root projection.

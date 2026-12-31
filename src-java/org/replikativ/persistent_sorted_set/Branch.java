@@ -3338,6 +3338,21 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     return copy;
   }
 
+  @Override
+  public Branch<Key, Address> withSalt(Object salt) {
+    final NodeState<Address> s = _state;                          // one snapshot
+    final Branch<Key, Address> copy = new Branch<>(_level, _len, _keys, s.addresses, s.children,
+                                                   _subtreeCount, _measure, _projCmp, _settings);
+    // The snapshot is shared: it is this node as it was stored. A later change to either
+    // node publishes a snapshot of its own.
+    copy._state = s;
+    copy._lazyCount = _lazyCount;
+    copy._childMeasures = _childMeasures;
+    copy._cmLazy = _cmLazy;
+    copy._salt = salt;
+    return copy;
+  }
+
   Branch<Key, Address> withProjCmp(Comparator projCmp) {
     NodeState<Address> s = _state;
     Address[] addrCopy = (s.addresses != null)
@@ -3367,6 +3382,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
                                              _subtreeCount, _measure, projCmp, _settings);
     copy._state = new NodeState<>(addrCopy, childCopy, s.buf);
     copy._lazyCount = _lazyCount;   // a cache of the same content
+    copy._salt = _salt;             // still the node that is stored
     // The array describes the children in THIS comparator's order. Without buffered edits
     // the projection comparator touches nothing, and the array stands. With them, a
     // comparator that orders ties differently replays a buffered leaf in another order,
