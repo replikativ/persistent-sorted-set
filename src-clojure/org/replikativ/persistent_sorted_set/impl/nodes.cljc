@@ -134,9 +134,8 @@
    sharing are lost exactly where they are wanted.
 
    Both real consumers already avoid this, independently, which is the strongest evidence the
-   old advice was the bug: datahike hashes `[addresses (canon slots)]` for a Branch and the
-   element vector for a Leaf; stratum hashes the address vector and the leaf's chunk keys.
-   `node->identity` is that subset, named."
+   old advice was the bug: datahike leaves the measures out of what it hashes, stratum hashes
+   the address vector and the leaf's chunk keys. `node->identity` is that subset, named."
   [node]
   (if-java-tree
      ;; `vec` the keys/addresses: the raw trimmed Java List isn't hash-coercible (hasch) and differs
@@ -266,7 +265,8 @@
    and a node made from this one by `conj` or `disj` does not either.
 
    A copy, because the node `store` is given can be reachable from two versions of a set, each
-   of which stores it.
+   of which stores it. It shares the arrays of the original, so of a transient's node it is
+   as short-lived as that: like any stored node, it stands once no transient edits it.
 
    Not on Jolt."
   [node salt]
