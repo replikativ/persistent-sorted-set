@@ -27,7 +27,8 @@
 (defn erase
   "`set` without `key`, and once it is stored, no node of it mentions `key`. [[disj]] does not
    promise that with `:diff-buf-size`: a removal can be buffered while the node that has the
-   key stays. Also for a key that is not in `set` any more. `cmp` has to tell `key` from every
+   key stays. Also for a key that is not in `set` any more, with two
+   exceptions in `doc/diff-buffering.md`. `cmp` has to tell `key` from every
    other element. Versions stored before keep their nodes, until they are collected."
   ([^PersistentSortedSet set key]
    (.erase set key (.comparator set)))

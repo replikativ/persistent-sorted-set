@@ -521,6 +521,16 @@ that no node of the stored result mentions it. Buffered changes of other keys st
 It works for a key that was removed before as well. The nodes of older versions are not touched;
 they go when the storage collects them.
 
+For a key that was removed before, two cases are not covered, because a search for the key does not
+lead to the node that still mentions it. Erase such a key instead of removing it, or write the whole
+tree anew:
+
+- The removal was buffered by a version of this library before 0.5.159, and the key was the largest
+  of its leaf.
+- `replace` has since moved another element past the key: with `[2 1]` removed, `[2 0]` replaced by
+  `[2 2]` under a comparator of the first part only. An index that has at most one element for each
+  first part at any time does not get there.
+
 ## Cost and trade-offs
 
 - **Writes.** Content-only commit: ~1 PUT (the root). Rebalancing commit: writes the affected
