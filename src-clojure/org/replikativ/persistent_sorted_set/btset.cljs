@@ -559,6 +559,26 @@
                           (BTSet. nr (.-subtree-count nr) (.-comparator set) (.-meta set)
                                   UNINITIALIZED_HASH (.-storage set) nil (.-settings set)))))))))))
 
+(defn unbuffer
+  "See `org.replikativ.persistent-sorted-set/unbuffer`."
+  [^BTSet set {:keys [sync?] :or {sync? true} :as opts}]
+  (async+sync sync?
+              (async
+               (if (nil? (.-address set))
+                 set
+                 (let [root (await (-root set opts))
+                       ;; A copy, because storing settles a node in place and other versions
+                       ;; hold this one.
+                       copy (when (and (instance? Branch root) (not (zero? (branch/buf-entries root))))
+                              (branch/unsettled-copy root))]
+                   (if (nil? copy)
+                     set
+                     (do
+                       (when (.-storage set)
+                         (storage/markFreed (.-storage set) (.-address set)))
+                       (BTSet. copy (.-cnt set) (.-comparator set) (.-meta set)
+                               UNINITIALIZED_HASH (.-storage set) nil (.-settings set)))))))))
+
 (defn store
   ([^BTSet set arg]
    (if (implements? storage/IStorage arg)

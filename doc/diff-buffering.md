@@ -479,6 +479,24 @@ cold-reconstruction cost: larger `B` buffers more commits before a flush but blo
 object and slows cold reads; smaller `B` does the reverse. When a node overflows, eviction is
 **biggest-first** (flush the largest dirty diffs, keep the small ones) — see *Store*.
 
+### Holding every change in the root
+
+`(store set {:root-buffer n})` replaces the budget for one call: the root keeps up to `n`
+changes and the branches below it none. It is for a storage that does not write the root as an
+object each time, but as its difference to an earlier root (a log of commits between two
+checkpoints, say):
+
+- a commit that changes no structure then writes nothing but that difference, however many
+  leaves it touches, and
+- a checkpoint, `(store (unbuffer set) {:root-buffer 0})`, writes each changed leaf once. A
+  set that is stored already is not stored again, which is why `unbuffer` is needed for one
+  whose root still holds changes.
+
+Give `n` room for all changes between two checkpoints. A root that overflows writes its child
+with the most changes, which in a tree of three levels is a whole branch and its leaves, and
+it does so again in nearly every later commit: on 200,000 elements that cost six times the
+bytes of a checkpoint every 50 commits.
+
 ## Cost and trade-offs
 
 - **Writes.** Content-only commit: ~1 PUT (the root). Rebalancing commit: writes the affected

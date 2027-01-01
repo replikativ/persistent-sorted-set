@@ -3353,6 +3353,50 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     return copy;
   }
 
+  /**
+   * This branch as a restore of its stored node with the buffered changes gives it: its
+   * addresses name stored nodes, and its slots hold what differs. For a child whose changes
+   * its parent buffers. The child itself is not written, so without this a version made from
+   * a stored one would share branches that are not settled, and storing the one would change
+   * the other: it would name nodes that only the one has written.
+   */
+  private Branch<Key, Address> bufferedForm(IStorage storage) {
+    final NodeState<Address> s = _state;                          // one snapshot
+    Address[] addresses = null;
+    Object[] children = null;
+    Object[] slots = null;
+    for (int i = 0; i < _len; ++i) {
+      if (s.addresses != null && s.addresses[i] != null) continue;
+      final Slot sl = (s.buf != null && s.buf.slots != null) ? (Slot) s.buf.slots[i] : null;
+      if (sl == null || sl.anchor == null) {
+        // Its parent could not have buffered it: the change of this child is nowhere.
+        throw new IllegalStateException(
+            "diff-buf: a branch to be buffered in its parent has a changed child without a buffered "
+            + "difference. Its diffBufSize is " + _settings.diffBufSize() + "; the storage must "
+            + "reconstruct a node with the budget of the set — see IStorage.restore and "
+            + "Settings.diffBufSize().");
+      }
+      if (addresses == null) {
+        addresses = (s.addresses != null) ? Arrays.copyOf(s.addresses, s.addresses.length)
+                                          : (Address[]) new Object[_keys.length];
+        children = Arrays.copyOf(s.children, s.children.length);
+        slots = Arrays.copyOf(s.buf.slots, s.buf.slots.length);
+      }
+      addresses[i] = (Address) sl.anchor;
+      Object c = _settings.readReference(children[i]);
+      if (c instanceof Branch) {
+        final Branch b = ((Branch) c).bufferedForm(storage);
+        if (sl.diff == null) slots[i] = new Slot(assembleNested(storage, b), sl.count, sl.measure, sl.anchor, slotBE(sl));
+        c = b;
+      }
+      children[i] = _settings.makeReference(c);
+    }
+    if (addresses == null) return this;
+    final Branch<Key, Address> copy = withSalt(null);
+    copy._state = new NodeState<>(addresses, children, new BufState(slots, bufEntriesOf(s.buf)));
+    return copy;
+  }
+
   Branch<Key, Address> withProjCmp(Comparator projCmp) {
     NodeState<Address> s = _state;
     Address[] addrCopy = (s.addresses != null)
@@ -3437,16 +3481,22 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
 
   @Override
   public Address store(IStorage<Key, Address> storage) {
+    final int buffer = _settings.diffBufSize();
+    return store(storage, buffer, buffer);
+  }
+
+  @Override
+  Address store(IStorage<Key, Address> storage, int buffer, int bufferBelow) {
     assert beginSettle();
     assert childMeasuresConsistent() : "child measures disagree with a resident child at level " + _level;
     try {
-      return storeImpl(storage);
+      return storeImpl(storage, buffer, bufferBelow);
     } finally {
       assert endSettle();
     }
   }
 
-  private Address storeImpl(IStorage<Key, Address> storage) {
+  private Address storeImpl(IStorage<Key, Address> storage, int budget, int bufferBelow) {
     if (_settings.diffBufSize() <= 0) {                           // baseline ⇒ byte-identical (I0)
       // SETTLE, baseline: stage the whole {addresses, children} pair on LOCAL copies of
       // ONE snapshot and publish ONCE. This replaces the historical per-slot two-step
@@ -3515,7 +3565,6 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     // so a flush never triggers a read; clean buffered-passthrough children consume budget
     // but are left untouched (flushing them would require loading their anchor). The running
     // total stays <= B strictly. See doc/diff-buffering.md (Store / eviction policy).
-    final int budget = _settings.diffBufSize();
     refreshMarkerSlots(storage);   // D2
     assert assertBufEntries(storage);  // -ea oracle: delta-maintained total == fresh subtree walk
 
@@ -3626,7 +3675,8 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
         embedded += csz[i];
         if (newChildren != null && newChildren[i] instanceof ANode) {
           if (newChildren == children0) newChildren = Arrays.copyOf(children0, children0.length);
-          newChildren[i] = _settings.makeReference(newChildren[i]);
+          final Object c = newChildren[i];
+          newChildren[i] = _settings.makeReference((c instanceof Branch) ? ((Branch) c).bufferedForm(storage) : c);
         }
       } else {
         writeList.add(i);                                       // doesn't fit ⇒ flush
@@ -3655,16 +3705,19 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
       pt.sort((x, y) -> Integer.compare(slotBE((Slot) fs[y]), slotBE((Slot) fs[x])));
       for (int i : pt) {
         if (embedded <= budget) break;
-        Object ref = (children0 != null) ? children0[i] : null;
+        Object ref = (newChildren != null) ? newChildren[i] : null;
         ANode c = (ref != null) ? (ANode) _settings.readReference(ref) : null;
         if (c == null) c = child(storage, i);                   // not resident ⇒ restore+project
+        // A copy, because storing settles a branch in place and versions that were stored
+        // before hold this one.
+        if (c instanceof Branch) c = c.withSalt(null);
         embedded -= slotBE((Slot) newSlots[i]);
         storage.markFreed((Address) newAddresses[i]);
-        newAddresses[i] = ((ANode<Key, Address>) c).store(storage);
+        newAddresses[i] = ((ANode<Key, Address>) c).store(storage, bufferBelow, bufferBelow);
         newSlots[i] = null;
-        if (newChildren != null && newChildren[i] instanceof ANode) {
+        if (newChildren != null) {
           if (newChildren == children0) newChildren = Arrays.copyOf(children0, children0.length);
-          newChildren[i] = _settings.makeReference(newChildren[i]);
+          newChildren[i] = _settings.makeReference(c);
         }
       }
     }
@@ -3674,7 +3727,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
       ANode child = (ANode) _settings.readReference(children0[i]);
       Slot sl = (slots0 != null) ? (Slot) slots0[i] : null;
       if (sl != null && sl.anchor != null) storage.markFreed((Address) sl.anchor);
-      newAddresses[i] = ((ANode<Key, Address>) child).store(storage);
+      newAddresses[i] = ((ANode<Key, Address>) child).store(storage, bufferBelow, bufferBelow);
       if (newSlots != null) newSlots[i] = null;
       if (newChildren != null && newChildren[i] instanceof ANode) {
         if (newChildren == children0) newChildren = Arrays.copyOf(children0, children0.length);
