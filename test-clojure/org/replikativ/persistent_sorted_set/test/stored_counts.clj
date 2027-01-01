@@ -48,20 +48,31 @@
 
 (defn- unknown? [blob] (neg? (long (or (:subtree-count blob) -1))))
 
+(defn- stack-slots
+  "The slots of a stored branch with its parent's on top. Only what the census reads: the
+   count, which is the parent's, and the indices below, which are those of both."
+  [own above]
+  (merge-with (fn [o a]
+                (if (and (map? (:diff o)) (not (:present (:diff o))) (not (:absent (:diff o))))
+                  (assoc a :diff (stack-slots (:diff o) (:diff a)))
+                  a))
+              own above))
+
 (defn- disk-census
   "What a restore of `addr` finds: {:branches n :unknown m :leaves #{addr}}.
 
    Under diff-buf a branch is not only its blob. A parent's slot for it, when it carries a
-   diff, is PROJECTED onto it at restore: the branch takes its count from the slot and its
-   own slots from the slot's nested diff, superseding what its blob says. So a blob without
-   a count is known all the same when such a slot stands above it."
+   diff, is PROJECTED onto it at restore: the branch takes its count from the slot, and the
+   slot's nested diff is stacked on the slots of its own blob — an index the parent names
+   takes the parent's count, any other keeps the blob's. So a blob without a count is known
+   all the same when such a slot stands above it."
   [disk addr]
   (let [acc (volatile! {:branches 0 :unknown 0 :leaves #{}})]
     ((fn walk [a entry]
        (let [{:keys [addresses] :as blob} (@disk a)
              projected? (and entry (some? (:diff entry)))]
          (if addresses
-           (let [slots (if projected? (:diff entry) (:slots blob))]
+           (let [slots (if projected? (stack-slots (:slots blob) (:diff entry)) (:slots blob))]
              (vswap! acc update :branches inc)
              (when (if projected?
                      (neg? (long (:count entry)))

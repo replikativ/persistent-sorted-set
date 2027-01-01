@@ -1,0 +1,242 @@
+(ns org.replikativ.persistent-sorted-set.test.stacked-buffers
+  "`store` with `:root-buffer` and `:branch-buffer`: every branch holds changes of its own, and
+   what a parent holds for a branch comes on top of them."
+  (:require [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]
+            [org.replikativ.persistent-sorted-set :as set]
+            [org.replikativ.persistent-sorted-set.cbor :as pss-cbor]
+            [org.replikativ.persistent-sorted-set.impl.nodes :as nodes]
+            [boring.core :as boring])
+  (:import [org.replikativ.persistent_sorted_set IStorage]))
+
+(def ^:private registry
+  (-> (boring/tag-registry)
+      pss-cbor/install-node-writers
+      (pss-cbor/install-node-readers {:default-bf 8})))
+
+;; `cache`: the nodes written and read, shared by address as Datahike does it
+(defrecord Disk [*disk cache]
+  IStorage
+  (store [_ node]
+    (let [addr (random-uuid)]
+      (swap! *disk assoc addr (boring/encode node {:registry registry}))
+      (when cache (swap! cache assoc addr node))
+      addr))
+  (accessed [_ _addr] nil)
+  (restore [_ addr]
+    (assert (@*disk addr) "a node that is not stored")
+    (or (when cache (@cache addr))
+        (let [node (boring/decode (@*disk addr) {:registry registry})]
+          (when cache (swap! cache assoc addr node))
+          node)))
+  (markFreed [_ _addr] nil) (isFreed [_ _addr] false) (freedInfo [_ _addr] nil))
+
+(def ^:private dbs 16)
+(def ^:dynamic *bf* 8)   ; 4 makes trees of five levels and more
+
+;; An element is a key with a value the order does not see: one can take the place of another
+;; that compares as equal, as a datom with a new transaction does.
+(defn- by-key [a b] (compare (first a) (first b)))
+
+(defn- empty-set [st] (set/sorted-set* {:comparator by-key :storage st :branching-factor *bf* :diff-buf-size dbs}))
+
+(defn- elements [ks] (map #(vector % 0) ks))
+
+(defn- cold "Reopened from the bytes." [addr st]
+  (set/restore-by by-key addr (->Disk (:*disk st) nil) {:branching-factor *bf* :diff-buf-size dbs}))
+
+(defn- warm [addr st] (set/restore-by by-key addr st {:branching-factor *bf* :diff-buf-size dbs}))
+
+(defn- blobs [st addr]
+  (let [blob (nodes/node->blob (boring/decode (@(:*disk st) addr) {:registry registry}))]
+    (cons blob (mapcat #(blobs st %) (:addresses blob)))))
+
+(defn- held "Changes a blob holds." [{:keys [level slots]}]
+  (letfn [(size [diff lvl] (if (zero? lvl)
+                             (+ (count (:absent diff)) (count (:present diff)))
+                             (reduce + (map #(size (:diff %) (dec lvl)) (vals diff)))))]
+    (reduce + (map #(size (:diff %) (dec level)) (vals slots)))))
+
+(defn- change [s ops]
+  (reduce (fn [s [op k v]]
+            (if (= :+ op)
+              (if-let [old (set/lookup s [k])] (set/replace s old [k v]) (conj s [k v]))
+              (disj s [k])))
+          s ops))
+
+(defn- change-model [m ops] (reduce (fn [m [op k v]] (if (= :+ op) (assoc m k v) (dissoc m k))) m ops))
+
+(defn- same? [model s]
+  (and (= (seq model) (seq s))
+       (= (count model) (count s))
+       (every? #(= % (set/lookup s [(first %)])) (take 20 model))
+       (= (count (filter #(<= 300 % 900) (keys model))) (set/count-slice s [300] [900]))))
+
+(deftest a-commit-states-only-its-own-change
+  (let [st    (->Disk (atom {}) nil)
+        base  (into (empty-set st) (elements (range 0 4000 2)))
+        _     (set/store base st {:root-buffer 0})
+        ;; the root passes its changes on to the branches below
+        s     (into base (elements (range 1 4000 100)))
+        a1    (set/store s st {:root-buffer 0 :branch-buffer 1000})
+        n     (count @(:*disk st))
+        s2    (conj (warm a1 st) [1003 1])
+        a2    (set/store s2 st {:root-buffer 1000 :branch-buffer 1000})
+        [root & below] (blobs st a2)]
+    (is (pos? (reduce + (map held below))))
+    (is (= 1 (held root)) "and not what the branch holds already")
+    (is (= (inc n) (count @(:*disk st))))
+    (is (= (vec s2) (vec (cold a2 st))))))
+
+(defn- recent "The first versions and the last ones." [vs] (if (< (count vs) 7) vs (into (subvec vs 0 2) (subvec vs (- (count vs) 4)))))
+
+(def ^:private gen-ops
+  "Some keys are changed again and again, so that one goes back to what an older node says."
+  (fn [n] (gen/vector (gen/tuple (gen/elements [:+ :+ :-])
+                                 (gen/one-of [(gen/choose 0 1500) (gen/elements (range 0 1500 90))])
+                                 (gen/choose 1 9))
+                      0 n)))
+
+(def ^:private gen-buffers (gen/tuple (gen/elements [0 3 10 40 100000]) (gen/elements [0 1 4 20 100000])))
+
+(defn- within? [[rb bb] bs]
+  (and (<= (held (first bs)) rb) (every? #(<= (held %) bb) (rest bs))))
+
+(def ^:private rounds-hold
+  (prop/for-all
+   [bf     (gen/elements [4 8])
+    start  (gen/vector (gen/choose 0 1500) 0 1200)
+    cached gen/boolean
+    rounds (gen/vector (gen/tuple (gen-ops 60) gen-buffers (gen/elements [:keep :warm :cold]) gen/boolean) 1 20)]
+   (binding [*bf* bf]
+     (let [st (->Disk (atom {}) (when cached (atom {})))]
+       (loop [s (into (empty-set st) (elements start)), model (into (sorted-map) (elements start)), older []
+              [[ops [rb bb] then transient?] & more] rounds]
+         (let [s     (if transient? (persistent! (reduce (fn [s [op k]] (if (= :+ op) (conj! s [k 0]) (disj! s [k]))) (transient s) ops))
+                         (change s ops))
+               model (if transient?
+                       (reduce (fn [m [op k]] (if (= :+ op) (cond-> m (not (m k)) (assoc k 0)) (dissoc m k))) model ops)
+                       (change-model model ops))
+               fresh? (nil? (.-_address ^org.replikativ.persistent_sorted_set.PersistentSortedSet s))
+               addr  (set/store s st {:root-buffer rb :branch-buffer bb})
+               kept  (conj older [addr model])]
+           (cond (not (same? model s)) false
+                 (not (every? (fn [[a m]] (same? m (cold a st))) (recent kept))) false
+                 (and fresh? (> (held (first (blobs st addr))) rb)) false
+                 (seq more) (recur (case then :keep s :warm (warm addr st) :cold (cold addr st))
+                                   model kept more)
+                 :else true)))))))
+
+;; A branch holds the removal of a key, the root that it came back, and then it goes again.
+(deftest a-key-can-return-to-what-the-stored-branch-says
+  (doseq [reopen? [false true], back [[:- 1000 1] [:+ 1000 5]]]
+    (let [st   (->Disk (atom {}) nil)
+          step (fn [s ops buffers] (let [s (change s ops), a (set/store s st buffers)] [(if reopen? (cold a st) s) a]))
+          base (into (empty-set st) (elements (range 0 4000 2)))
+          _    (set/store base st {:root-buffer 0})
+          deep {:root-buffer 0 :branch-buffer 1000}
+          [s _] (step base [back [:+ 7 1]] deep)               ; in the level below the root
+          [s _] (step s [(if (= :- (first back)) [:+ 1000 7] [:- 1000 7])] {:root-buffer 1000 :branch-buffer 1000})
+          [s a] (step s [back] {:root-buffer 1000 :branch-buffer 1000})]
+      (is (= (if (= :- (first back)) nil [1000 5]) (set/lookup (cold a st) [1000])))
+      (is (= (vec s) (vec (cold a st)))))))
+
+(deftest every-version-reads-as-it-was-written
+  (let [r (tc/quick-check 400 rounds-hold)]
+    (is (:pass? r) (pr-str (select-keys r [:shrunk :seed])))))
+
+(def ^:private forks-hold
+  "Each step makes a few versions, one from the other, before it stores any: they share nodes
+   that are not stored. It stores them in some order, and may drop what that wrote."
+  (prop/for-all
+   [bf     (gen/elements [4 8])
+    start  (gen/vector (gen/choose 0 1500) 0 1200)
+    cached gen/boolean
+    steps  (gen/vector (gen/tuple gen/nat
+                                  (gen/not-empty (gen/vector (gen/tuple (gen-ops 30) (gen/one-of [(gen/return nil) gen-buffers gen-buffers gen-buffers])) 1 4))
+                                  (gen/elements [:in-order :reversed :reversed :last-only])
+                                  (gen/elements [:keep :keep :drop]))
+                       1 15)]
+   (binding [*bf* bf]
+     (let [st     (->Disk (atom {}) (when cached (atom {})))
+           model  (into (sorted-map) (elements start))
+           s      (into (empty-set st) (elements start))
+           put    (fn [s b] (if b (set/store s st {:root-buffer (first b) :branch-buffer (second b)}) (set/store s st)))
+           reads? (fn [[s m a]] (and (same? m s) (same? m (cold a st))))]
+       (loop [versions [[s model (set/store s st)]], [[n makes order fate] & more] steps]
+         (let [[s model] (nth versions (mod n (count versions)))
+               before    @(:*disk st)
+               made      (rest (reductions (fn [[s m] [ops b]] [(change s ops) (change-model m ops) b]) [s model] makes))
+               stored    (mapv (fn [[s m b]] [s m (put s b)])
+                               (case order :in-order made :reversed (reverse made) :last-only [(last made)]))
+               kept      (into versions stored)]
+           (cond (not (every? reads? (recent kept))) false
+                 (= :drop fate) (do (reset! (:*disk st) before)
+                                    (when cached (reset! (:cache st) {}))
+                                    (cond (not (every? reads? (recent versions))) false
+                                        ;; the ones dropped are still in memory and share nodes with these
+                                          (seq more) (recur versions more)
+                                          :else true))
+                 (seq more) (recur kept more)
+                 :else true)))))))
+
+(deftest versions-that-share-nodes-do-not-depend-on-each-other
+  (let [r (tc/quick-check 400 forks-hold)]
+    (is (:pass? r) (pr-str (select-keys r [:shrunk :seed])))))
+
+(defn- mentioned "Every key that a node says anything about: elements, separators, buffered changes." [st addr]
+  (into #{} (comp (mapcat #(tree-seq coll? seq (select-keys % [:keys :slots])))
+                  (filter #(and (vector? %) (= 2 (count %)) (int? (first %)) (int? (second %))))
+                  (map first))
+        (blobs st addr)))
+
+(defn- erase [s ks] (reduce #(set/erase %1 [%2] by-key) s ks))
+
+(def ^:private erased-keys-are-gone
+  "Keys are changed and removed in rounds as above, and some are erased: of what is in the set,
+   of what went before, and of what never was there."
+  (prop/for-all
+   [bf     (gen/elements [4 8])
+    start  (gen/vector (gen/choose 0 1500) 0 1200)
+    cached gen/boolean
+    rounds (gen/vector (gen/tuple (gen-ops 60) gen-buffers (gen/elements [:keep :warm :cold]) gen/boolean
+                                  (gen/vector gen/nat 0 4))
+                       1 20)]
+   (binding [*bf* bf]
+     (let [st (->Disk (atom {}) (when cached (atom {})))]
+       (loop [s (into (empty-set st) (elements start)), model (into (sorted-map) (elements start)), was (set start), gone #{}
+              [[ops [rb bb] then transient? picks] & more] rounds]
+         (let [s     (change s ops)
+               model (change-model model ops)
+               added (into #{} (keep (fn [[op k]] (when (= :+ op) k))) ops)
+               was   (into was added)
+               ks    (when (seq was) (let [v (vec was)] (map #(nth v (mod (* 7919 %) (count v))) picks)))
+               s     (if transient? (persistent! (erase (transient s) ks)) (erase s ks))
+               model (reduce dissoc model ks)
+               gone  (into (reduce disj gone added) ks)
+               addr  (set/store s st {:root-buffer rb :branch-buffer bb})]
+           (cond (not (same? model s)) false
+                 (not (same? model (cold addr st))) false
+                 (some gone (mentioned st addr)) false
+                 (seq more) (recur (case then :keep s :warm (warm addr st) :cold (cold addr st)) model was gone more)
+                 :else true)))))))
+
+(deftest an-erased-key-is-in-no-node
+  (let [r (tc/quick-check 400 erased-keys-are-gone)]
+    (is (:pass? r) (pr-str (select-keys r [:shrunk :seed])))))
+
+(deftest erasing-leaves-other-buffered-changes-where-they-are
+  (let [st    (->Disk (atom {}) nil)
+        base  (into (empty-set st) (elements (range 0 4000 2)))
+        _     (set/store base st {:root-buffer 0})
+        s     (into base (elements (range 1 4000 20)))
+        a     (set/store s st {:root-buffer 1000 :branch-buffer 1000})
+        n     (count @(:*disk st))
+        s     (set/erase (disj (cold a st) [1000]) [1000] by-key)
+        a     (set/store s st {:root-buffer 1000 :branch-buffer 1000})
+        level (:level (first (blobs st a)))]
+    (is (= (+ n level 1) (count @(:*disk st))) "one path")
+    (is (< 150 (reduce + (map held (blobs st a)))))
+    (is (not ((mentioned st a) 1000)))))

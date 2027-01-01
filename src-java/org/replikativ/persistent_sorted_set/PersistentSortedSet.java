@@ -788,20 +788,20 @@ public class PersistentSortedSet<Key, Address> extends APersistentSortedSet<Key,
   }
 
   public Address store() {
-    return store(-1);
+    return store(-1, 0);
   }
 
   /**
-   * Stores what is not stored yet, with every buffered change in the root: it keeps up to
-   * `rootBuffer` of them and the branches below it none. See `store` in the Clojure API.
+   * Stores what is not stored yet. The root keeps up to `rootBuffer` buffered changes and each
+   * branch below it up to `branchBuffer`. See `store` in the Clojure API.
    */
-  public Address storeWithRootBuffer(IStorage<Key, Address> storage, int rootBuffer) {
-    if (rootBuffer < 0) throw new IllegalArgumentException("rootBuffer must not be negative");
+  public Address storeWithBuffers(IStorage<Key, Address> storage, int rootBuffer, int branchBuffer) {
+    if (rootBuffer < 0 || branchBuffer < 0) throw new IllegalArgumentException("a buffer must not be negative");
     _storage = storage;
-    return store(rootBuffer);
+    return store(rootBuffer, branchBuffer);
   }
 
-  private Address store(int rootBuffer) {
+  private Address store(int rootBuffer, int branchBuffer) {
     assert _storage != null;
 
     if (_address == null) {
@@ -812,7 +812,7 @@ public class PersistentSortedSet<Key, Address> extends APersistentSortedSet<Key,
             "PersistentSortedSet cannot be stored: it has no address and its root reference "
             + "was cleared. `_address == null` must imply a strongly-held root (see markDirty).");
       }
-      address(rootBuffer < 0 ? root.store(_storage) : root.store(_storage, rootBuffer, 0));
+      address(rootBuffer < 0 ? root.store(_storage) : root.store(_storage, rootBuffer, branchBuffer));
       _root = _settings.makeReference(root);
     }
 
@@ -1105,6 +1105,29 @@ public class PersistentSortedSet<Key, Address> extends APersistentSortedSet<Key,
     long rootCount = getSubtreeCount(newRoot);
     int newCount = (rootCount >= 0) ? (int) rootCount : -1;
     return new PersistentSortedSet(_meta, _cmp, null, _storage, newRoot, newCount, _settings, _version + 1);
+  }
+
+  /**
+   * This set without `key`, and when it is stored, no node of it mentions the key: neither one
+   * that held it, nor a buffered change that removes or adds it. The nodes on its path are
+   * written in full for that. Also for a key that is not in the set, but was. Nodes of other
+   * versions stay as they are. `cmp` has to tell `key` from every other element.
+   */
+  public PersistentSortedSet erase(Object key, Comparator cmp) {
+    ensureLiveTransient();
+    final ANode root = root();
+    // Without buffered changes a removal writes the path, and an absent key is nowhere.
+    if (!(root instanceof Branch) || root._settings.diffBufSize() <= 0
+        || cmp.compare(key, root.maxKey()) > 0) return disjoin(key, cmp);
+    final ANode nb = ((Branch) root).rewritePath(_storage, key, cmp);
+    if (_storage != null && _address != null) _storage.markFreed(_address);
+    if (editable()) {
+      markDirty(nb);
+      _version += 1;
+      return disjoin(key, cmp);
+    }
+    return new PersistentSortedSet(_meta, _cmp, null, _storage, nb, _count, _settings, _version + 1)
+        .disjoin(key, cmp);
   }
 
   /**

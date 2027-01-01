@@ -24,6 +24,16 @@
   [^PersistentSortedSet set key ^Comparator cmp]
   (.disjoin set key cmp))
 
+(defn erase
+  "`set` without `key`, and once it is stored, no node of it mentions `key`. [[disj]] does not
+   promise that with `:diff-buf-size`: a removal can be buffered while the node that has the
+   key stays. Also for a key that is not in `set` any more. `cmp` has to tell `key` from every
+   other element. Versions stored before keep their nodes, until they are collected."
+  ([^PersistentSortedSet set key]
+   (.erase set key (.comparator set)))
+  ([^PersistentSortedSet set key ^Comparator cmp]
+   (.erase set key cmp)))
+
 (defn slice
   "An iterator for part of the set with provided boundaries.
    `(slice set from to)` returns iterator for all Xs where from <= X <= to.
@@ -660,10 +670,13 @@
 
    With `:diff-buf-size` a stored branch can hold changes of its children instead of having
    them written, up to that many. `{:root-buffer n}` changes where they are held, for this
-   call: up to `n` in the root and none in the branches below it. A storage that keeps the
-   root elsewhere, say as a difference to an earlier one, then writes no other node for most
-   changes, and `{:root-buffer 0}` writes a tree without any buffered change. A set that is
-   stored already is not stored again; see `unbuffer`."
+   call: up to `n` in the root, and up to `:branch-buffer` (default 0) in each branch below
+   it. A storage that keeps the root elsewhere, say as a difference to an earlier one, then
+   writes no other node for most changes. What the root holds for a branch comes on top of
+   what the stored branch holds itself, so a change is stated once, and moves down a level
+   when the buffer above is full. `{:root-buffer 0}` buffers no change of this call; branches
+   that did not change keep what they hold. A set that is stored already is not stored again;
+   see `unbuffer`, and `erase` for a key that must not stay in any node."
   ([^PersistentSortedSet set]
    (.store set))
   ([^PersistentSortedSet set arg]
@@ -671,9 +684,9 @@
    (if (or (nil? arg) (instance? IStorage arg))
      (.store set ^IStorage arg)
      (store set (.-_storage set) arg)))
-  ([^PersistentSortedSet set ^IStorage storage {:keys [root-buffer]}]
+  ([^PersistentSortedSet set ^IStorage storage {:keys [root-buffer branch-buffer]}]
    (if root-buffer
-     (.storeWithRootBuffer set storage (int (min root-buffer Integer/MAX_VALUE)))
+     (.storeWithBuffers set storage (int (min root-buffer Integer/MAX_VALUE)) (int (min (or branch-buffer 0) Integer/MAX_VALUE)))
      (.store set storage))))
 
 (defn unbuffer
