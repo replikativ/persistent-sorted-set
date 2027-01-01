@@ -718,6 +718,18 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     }
   }
 
+  /**
+   * A write that does not buffer would drop what this node holds. A set without a budget takes on
+   * that of its root, except with a leafProcessor, and then only the root is looked at when the
+   * tree is opened.
+   */
+  private void checkKeepsBuffers(Settings settings) {
+    if (settings.diffBufSize() <= 0 && bufEntries() > 0)
+      throw new IllegalStateException(
+          "diff-buf: this node holds buffered elements, and a write with diffBufSize 0 would drop "
+          + "them. A tree with buffered elements cannot be changed with a leafProcessor.");
+  }
+
   private void installBuf(BufState buf) {
     NodeState<Address> s = _state;
     _state = new NodeState<>(s.addresses, s.children, buf);
@@ -1343,6 +1355,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
 
   @Override
   public ANode[] add(IStorage storage, Key key, Comparator<Key> cmp, Settings settings) {
+    checkKeepsBuffers(settings);
     int idx = search(key, cmp);
     if (idx >= 0) { // already in set
       return PersistentSortedSet.UNCHANGED;
@@ -1685,6 +1698,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
 
   @Override
   public ANode[] remove(IStorage storage, Key key, ANode _left, ANode _right, Comparator<Key> cmp, Settings settings) {
+    checkKeepsBuffers(settings);
     Branch left = (Branch) _left;
     Branch right = (Branch) _right;
 
@@ -2614,6 +2628,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
 
   @Override
   public ANode[] replace(IStorage storage, Key oldKey, Key newKey, Comparator<Key> cmp, Settings settings) {
+    checkKeepsBuffers(settings);
     assert 0 == cmp.compare(oldKey, newKey) : "oldKey and newKey must compare as equal (cmp.compare must return 0)";
 
     // Find which child contains the key

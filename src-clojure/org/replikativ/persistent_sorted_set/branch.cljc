@@ -414,13 +414,19 @@
             {:absent [] :present []}
             diff)))
 
+(defn- put
+  "`m` with `v` at `k`. `assoc` on a sorted map keeps the value it has if the new one is equal, and
+  elements that are equal can differ. The JVM compares by identity there."
+  [m k v]
+  (if (contains? m k) (assoc (dissoc m k) k v) (assoc m k v)))
+
 (defn- apply-leaf-diff [m diff]
   (cond
     (nil? diff)    m
-    (sorted? diff) (reduce (fn [m e] (assoc m (key e) (val e))) m (seq diff))
+    (sorted? diff) (reduce (fn [m e] (put m (key e) (val e))) m (seq diff))
     :else          (as-> m m
-                     (reduce (fn [m el] (assoc m el ABSENT)) m (:absent diff))
-                     (reduce (fn [m el] (assoc m el el)) m (:present diff)))))
+                     (reduce (fn [m el] (put m el ABSENT)) m (:absent diff))
+                     (reduce (fn [m el] (put m el el)) m (:present diff)))))
 
 (defn- leaf-diff-as-map
   "A leaf's buffered changes as a map under `cmp`, whichever form they have."
@@ -883,14 +889,7 @@
                               (== (.-level node) 1)
                               ;; leaf child: accumulate net-latest-wins, rebuilding a _projCmp-sorted
                               ;; map from a restored storage-form diff {:absent [..] :present [..]}.
-                              (let [pd (when prev (:diff prev))
-                                    d  (cond
-                                         (sorted? pd) pd
-                                         (map? pd)    (as-> (sorted-map-by pcmp) d
-                                                        (reduce (fn [d el] (assoc d el ABSENT)) d (:absent pd))
-                                                        (reduce (fn [d el] (assoc d el el)) d (:present pd)))
-                                         :else        (sorted-map-by pcmp))]
-                                (reduce (fn [d [k v]] (assoc d k v)) d kvs))
+                              (reduce (fn [d [k v]] (put d k v)) (leaf-diff-as-map (:diff prev) pcmp) kvs)
                               ;; branch child: anchor marker (nested diff derived at store)
                               :else nil)
                      cnt     (await (child-count node storage i opts))

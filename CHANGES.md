@@ -9,6 +9,11 @@
   read as they did. **A version before this one misreads trees written with `:diff-buf-size` above
   0 by this one**, so upgrade all readers first. Not on Jolt, which does not buffer changes.
 
+- **Two old mistakes with `:diff-buf-size` above 0 are fixed.** In ClojureScript, an element
+  replaced twice by elements that are equal but differ could come back in its older form after
+  a restore. On the JVM, a write with a `:leaf-processor` to a tree whose buffered changes are
+  all below the root dropped some of them; now it is refused, as it was for changes in the root.
+
 - **`erase` removes a key from every node.** With `:diff-buf-size` above 0 a removed element stays
   in its stored leaf until that is written. `(erase set key)` writes the nodes on the key's path,
   so that none of the stored result mentions it, also for a key that was removed before. Not on
