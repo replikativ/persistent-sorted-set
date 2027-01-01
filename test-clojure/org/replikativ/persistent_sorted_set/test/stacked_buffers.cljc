@@ -236,6 +236,20 @@
   (let [r (tc/quick-check cases erased-keys-are-gone)]
     (is (:pass? r) (pr-str (select-keys r [:shrunk :seed])))))
 
+(deftest a-key-that-was-removed-before-can-be-erased
+  ;; Also one that was the largest of its leaf. If that removal were buffered, a search for the
+  ;; key would end in the next leaf.
+  (let [st   (->Disk (atom {}) nil)
+        base (into (empty-set st) (elements (range 200)))
+        a    (set/store base st {:root-buffer 0})
+        all  {:root-buffer 1000 :branch-buffer 1000}
+        left (for [k (range 200)
+                   :let [removed (set/store (disj (cold a st) [k]) st all)
+                         erased  (set/store (set/erase (cold removed st) [k] by-key) st all)]
+                   :when ((mentioned st erased) k)]
+               k)]
+    (is (= [] (vec left)))))
+
 (deftest erasing-leaves-other-buffered-changes-where-they-are
   (let [st    (->Disk (atom {}) nil)
         base  (into (empty-set st) (elements (range 0 4000 2)))
