@@ -80,7 +80,7 @@
       #?(:clj node :cljs (if (false? (:sync? opts)) (pcps/async node) node))))
   (markFreed [_ addr] (when *freed* (swap! *freed* conj addr)) nil) (isFreed [_ _addr] false) (freedInfo [_ _addr] nil))
 
-(def ^:private cases #?(:clj 400 :cljs 100))
+(def ^:private cases #?(:clj 400 :cljs 50))
 
 (def ^:private dbs 16)
 (def ^:dynamic *bf* 8)   ; 4 makes trees of five levels and more
