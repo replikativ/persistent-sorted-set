@@ -592,6 +592,7 @@
                 (do
                   (set! (.-storage set) storage)
                   (when (nil? (.-address set))
+                    (set! (.-root set) (branch/to-store (.-root set)))
                     (set! (.-address set) (await (node/store (.-root set) storage opts))))
                   (.-address set))))))
 

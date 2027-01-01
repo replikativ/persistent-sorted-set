@@ -150,7 +150,12 @@
   (gen/vector (gen/tuple gen/nat
                          (gen/vector (gen/tuple (gen/elements [:+ :+ :-]) (gen/choose 0 1500)) 0 30)
                          (gen/elements [nil 0 5 40 100000 100000 :unbuffer])
-                         (gen/elements [:keep :keep :drop]))
+                         (gen/elements [:keep :keep :drop])
+                         ;; one made from it before it is stored, and stored after it
+                         (gen/one-of [(gen/return nil)
+                                      (gen/tuple (gen/vector (gen/tuple (gen/elements [:+ :+ :-]) (gen/choose 0 1500)) 0 8)
+                                                 (gen/elements [nil 0 5 40])
+                                                 (gen/elements [:keep :drop]))]))
               1 15))
 
 (def ^:private forks-hold
@@ -159,16 +164,22 @@
                 (let [st    (disk)
                       model (into (sorted-set) start)
                       s     (into (empty-set st 16) start)]
-                  (loop [versions [[s model (set/store s st)]], [[n ops mode fate] & more] forks]
+                  (loop [versions [[s model (set/store s st)]], [[n ops mode fate [ops' mode' fate' :as ahead?]] & more] forks]
                     (let [[s model] (nth versions (mod n (count versions)))
                           before    @(:*disk st)
                           s         (if (= :unbuffer mode) (set/unbuffer s) (change s ops))
                           model     (if (= :unbuffer mode) model (change model ops))
+                          ahead     (when ahead? (change s ops'))
                           addr      (case mode
                                       nil       (set/store s st)
                                       :unbuffer (set/store s st {:root-buffer 0})
                                       (set/store s st {:root-buffer mode}))
                           kept      (conj versions [s model addr])
+                          between   @(:*disk st)
+                          ahead     (when ahead? [ahead (change model ops')
+                                                  (if mode' (set/store ahead st {:root-buffer mode'}) (set/store ahead st))])
+                          _         (when (= :drop fate') (reset! (:*disk st) between))
+                          kept      (if (= :keep fate') (conj kept ahead) kept)
                           reads?    (fn [[s m a]] (= (seq m) (seq s) (seq (cold a st 16))))]
                       (cond (not (every? reads? kept)) false
                             (= :drop fate) (do (reset! (:*disk st) before)
@@ -182,6 +193,24 @@
   (let [r (tc/quick-check #?(:clj 300 :cljs 60) forks-hold)]
     (is (:pass? r) (pr-str (select-keys r [:shrunk :seed])))))
 
+;; A writer can go on from a version before that is stored. Both then share branches that hold the
+;; changes of the first, and whichever is stored second finds them stored already.
+(deftest a-version-made-before-the-store-leaves-the-stored-one-as-it-is
+  (doseq [buffer [nil 0 16]]
+    (testing (str "the second is stored with " buffer)
+      (let [st    (disk)
+            base  (into (empty-set st 16) (range 0 4000 2))
+            _     (set/store base st)
+            ;; too many for the root: a branch below is written and keeps some of them
+            s     (reduce conj base (range 1 200 10))
+            ahead (conj s 3999)
+            _     (set/store s st)
+            kept  @(:*disk st)
+            _     (if buffer (set/store ahead st {:root-buffer buffer}) (set/store ahead st))]
+        (reset! (:*disk st) kept)
+        (let [s' (conj s 53)]
+          (is (= (vec s') (vec (cold (set/store s' st {:root-buffer 0}) st 16)))))))))
+
 (deftest without-buffering-the-option-changes-nothing
   (let [st (disk)
         s  (into (empty-set st 0) (range 1000))
@@ -189,3 +218,16 @@
     (is (identical? s (set/unbuffer s)))
     (is (not-any? :slots (blobs st a)))
     (is (= (range 1000) (vec (cold a st 0))))))
+
+;; A set with other metadata is another version with the same root.
+(deftest two-sets-with-one-root-are-stored-on-their-own
+  (let [st    (disk)
+        base  (into (empty-set st 16) (range 0 4000 2))
+        _     (set/store base st)
+        s     (reduce conj base (range 1 30 2))
+        other (with-meta s {:a 1})
+        _     (set/store s st)
+        kept  @(:*disk st)
+        _     (set/store other st {:root-buffer 0})]
+    (reset! (:*disk st) kept)
+    (is (= (vec (conj s 2001)) (vec (cold (set/store (conj s 2001) st {:root-buffer 0}) st 16))))))
