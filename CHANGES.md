@@ -26,7 +26,8 @@
   and storing the set filled the addresses in. If its nodes were then given up, for example
   because the root was never published, the older version named nodes that do not exist, and
   the next set stored from it could not be read. A buffered branch now gets the form it has
-  after a restore, and `store` writes a copy of one that an older version holds.
+  after a restore, and `store` writes a copy of one that an older version holds. The same
+  holds for a version that was made before the older one was stored and is stored after it.
 
 - **A storage can keep a value with each node it stores.** `impl.nodes/with-salt` gives a
   copy of a node that carries it and `impl.nodes/salt` reads it. It is written into the blob

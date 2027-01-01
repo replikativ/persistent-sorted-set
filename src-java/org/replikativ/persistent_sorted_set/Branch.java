@@ -3487,6 +3487,20 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
   }
 
   /**
+   * The node to store where this one is to be stored: itself, or a copy if it has been stored
+   * already. Two versions can share a branch before either is stored. Storing settles it in
+   * place, and doing so a second time, with room for fewer changes, would put nodes that only
+   * the second version has written into the first.
+   */
+  Branch<Key, Address> toStore() {
+    final Address[] addresses = _state.addresses;
+    if (addresses == null) return this;
+    for (int i = 0; i < _len; ++i)
+      if (addresses[i] == null) return this;
+    return withSalt(null);
+  }
+
+  /**
    * This branch as a restore of its stored node with the buffered changes gives it: its
    * addresses name stored nodes, and its slots hold what differs. For a child whose changes
    * its parent buffers. The child itself is not written, so without this a version made from
@@ -3850,9 +3864,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
         Object ref = (newChildren != null) ? newChildren[i] : null;
         ANode c = (ref != null) ? (ANode) _settings.readReference(ref) : null;
         if (c == null) c = child(storage, i);                   // not resident ⇒ restore+project
-        // A copy, because storing settles a branch in place and versions that were stored
-        // before hold this one.
-        if (c instanceof Branch) c = c.withSalt(null);
+        if (c instanceof Branch) c = ((Branch) c).toStore();
         embedded -= slotBE((Slot) newSlots[i]);
         storage.markFreed((Address) newAddresses[i]);
         newAddresses[i] = ((ANode<Key, Address>) c).store(storage, bufferBelow, bufferBelow);
@@ -3867,13 +3879,14 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     // Pass 3: write the flushed/structural children (all resident ⇒ no read).
     for (int i : writeList) {
       ANode child = (ANode) _settings.readReference(children0[i]);
+      if (child instanceof Branch) child = ((Branch) child).toStore();
       Slot sl = (slots0 != null) ? (Slot) slots0[i] : null;
       if (sl != null && sl.anchor != null) storage.markFreed((Address) sl.anchor);
       newAddresses[i] = ((ANode<Key, Address>) child).store(storage, bufferBelow, bufferBelow);
       if (newSlots != null) newSlots[i] = null;
       if (newChildren != null && newChildren[i] instanceof ANode) {
         if (newChildren == children0) newChildren = Arrays.copyOf(children0, children0.length);
-        newChildren[i] = _settings.makeReference(newChildren[i]);
+        newChildren[i] = _settings.makeReference(child);
       }
     }
     // Settle: this node now equals its durable object, whose remaining slots are exactly the

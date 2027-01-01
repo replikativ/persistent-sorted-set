@@ -11,13 +11,32 @@
             [boring.core :as boring]
             #?@(:cljs [[is.simm.partial-cps.async :as pcps :refer [await] :include-macros true]
                        [org.replikativ.persistent-sorted-set.btset :refer [BTSet]]
+                       [org.replikativ.persistent-sorted-set.impl.measure :as measure]
                        [org.replikativ.persistent-sorted-set.impl.storage :refer [IStorage]]]))
-  #?(:clj (:import [org.replikativ.persistent_sorted_set IStorage PersistentSortedSet])))
+  #?(:clj (:import [org.replikativ.persistent_sorted_set IMeasure IStorage PersistentSortedSet])))
+
+;; The sum of all keys and values: wrong as soon as an element is missing, old or there twice.
+(defn- weigh [[k v]] (+ (* 31 k) v))
+
+(def ^:private total
+  #?(:clj  (reify IMeasure
+             (identity [_] 0)
+             (extract [_ e] (weigh e))
+             (merge [_ a b] (+ a b))
+             (remove [_ current e _] (- current (weigh e))))
+     :cljs (reify measure/IMeasure
+             (identity-measure [_] 0)
+             (extract [_ e] (weigh e))
+             (merge-measure [_ a b] (+ a b))
+             (remove-measure [_ current e _] (- current (weigh e)))
+             (weight [_ _] 1))))
 
 (def ^:private registry
   (-> (boring/tag-registry)
       pss-cbor/install-node-writers
-      (pss-cbor/install-node-readers {:default-bf 8})))
+      (pss-cbor/install-node-readers {:default-bf 8 :measure-ops total})))
+
+(def ^:dynamic *freed* "An atom that collects the addresses the library gives up, or nil." nil)
 
 ;; `cache`: the nodes written and read, shared by address as Datahike does it
 (defrecord Disk [*disk cache]
@@ -34,7 +53,7 @@
     (let [node (or (when cache (@cache addr)) (boring/decode (@*disk addr) {:registry registry}))]
       (when cache (swap! cache assoc addr node))
       #?(:clj node :cljs (if (false? (:sync? opts)) (pcps/async node) node))))
-  (markFreed [_ _addr] nil) (isFreed [_ _addr] false) (freedInfo [_ _addr] nil))
+  (markFreed [_ addr] (when *freed* (swap! *freed* conj addr)) nil) (isFreed [_ _addr] false) (freedInfo [_ _addr] nil))
 
 (def ^:private cases #?(:clj 400 :cljs 100))
 
@@ -45,12 +64,12 @@
 ;; that compares as equal, as a datom with a new transaction does.
 (defn- by-key [a b] (compare (first a) (first b)))
 
-(defn- empty-set [st] (set/sorted-set* {:comparator by-key :storage st :branching-factor *bf* :diff-buf-size dbs}))
+(defn- empty-set [st] (set/sorted-set* {:comparator by-key :storage st :branching-factor *bf* :diff-buf-size dbs :measure total}))
 
 (defn- elements [ks] (map #(vector % 0) ks))
 
 (defn- warm [addr st]
-  (let [opts {:comparator by-key :branching-factor *bf* :diff-buf-size dbs}]
+  (let [opts {:comparator by-key :branching-factor *bf* :diff-buf-size dbs :measure total}]
     #?(:clj (set/restore-by by-key addr st opts) :cljs (set/restore addr st opts))))
 
 (defn- cold "Reopened from the bytes." [addr st] (warm addr (->Disk (:*disk st) nil)))
@@ -80,7 +99,16 @@
   (and (= (seq model) (seq s))
        (= (count model) (count s))
        (every? #(= % (set/lookup s [(first %)])) (take 20 model))
-       (= (count (filter #(<= 300 % 900) (keys model))) (set/count-slice s [300] [900]))))
+       (let [within (filter #(<= 300 (first %) 900) model)
+             sum    #(reduce + 0 (map weigh %))]
+         (and (= (count within) (set/count-slice s [300] [900]))
+              (= (sum model) (or (set/measure s) 0))
+              (= (sum within) (or (set/measure-slice s [300] [900]) 0))
+              (= within (or (seq (set/slice s [300] [900])) ()))
+              (= (reverse within) (or (seq (set/rslice s [900] [300])) ()))))))
+
+(defn- freed-in-use? "Whether the tree at `addr` has a node that was given up." [st addr]
+  (boolean (some @*freed* (cons addr (mapcat :addresses (blobs st addr))))))
 
 (deftest a-commit-states-only-its-own-change
   (doseq [reopened? [true false]]
@@ -110,16 +138,13 @@
 
 (def ^:private gen-buffers (gen/tuple (gen/elements [0 3 10 40 100000]) (gen/elements [0 1 4 20 100000])))
 
-(defn- within? [[rb bb] bs]
-  (and (<= (held (first bs)) rb) (every? #(<= (held %) bb) (rest bs))))
-
 (def ^:private rounds-hold
   (prop/for-all
    [bf     (gen/elements [4 8])
     start  (gen/vector (gen/choose 0 1500) 0 1200)
     cached gen/boolean
     rounds (gen/vector (gen/tuple (gen-ops 60) gen-buffers (gen/elements [:keep :warm :cold]) gen/boolean) 1 20)]
-   (binding [*bf* bf]
+   (binding [*bf* bf, *freed* (atom #{})]
      (let [st (->Disk (atom {}) (when cached (atom {})))]
        (loop [s (into (empty-set st) (elements start)), model (into (sorted-map) (elements start)), older []
               [[ops [rb bb] then transient?] & more] rounds]
@@ -134,6 +159,7 @@
            (cond (not (same? model s)) false
                  (not (every? (fn [[a m]] (same? m (cold a st))) (recent kept))) false
                  (and fresh? (> (held (first (blobs st addr))) rb)) false
+                 (freed-in-use? st addr) false
                  (seq more) (recur (case then :keep s :warm (warm addr st) :cold (cold addr st))
                                    model kept more)
                  :else true)))))))
@@ -158,7 +184,8 @@
 
 (def ^:private forks-hold
   "Each step makes a few versions, one from the other, before it stores any: they share nodes
-   that are not stored. It stores them in some order, and may drop what that wrote."
+   that are not stored. It stores them in some order, and may drop what that wrote, or only
+   what the last one did, as if a commit had failed after others that were made with it."
   (prop/for-all
    [bf     (gen/elements [4 8])
     start  (gen/vector (gen/choose 0 1500) 0 1200)
@@ -166,7 +193,7 @@
     steps  (gen/vector (gen/tuple gen/nat
                                   (gen/not-empty (gen/vector (gen/tuple (gen-ops 30) (gen/one-of [(gen/return nil) gen-buffers gen-buffers gen-buffers])) 1 4))
                                   (gen/elements [:in-order :reversed :reversed :last-only])
-                                  (gen/elements [:keep :keep :drop]))
+                                  (gen/elements [:keep :keep :drop :drop-last :drop-last]))
                        1 15)]
    (binding [*bf* bf]
      (let [st     (->Disk (atom {}) (when cached (atom {})))
@@ -178,9 +205,11 @@
          (let [[s model] (nth versions (mod n (count versions)))
                before    @(:*disk st)
                made      (rest (reductions (fn [[s m] [ops b]] [(change s ops) (change-model m ops) b]) [s model] makes))
-               stored    (mapv (fn [[s m b]] [s m (put s b)])
-                               (case order :in-order made :reversed (reverse made) :last-only [(last made)]))
-               kept      (into versions stored)]
+               todo      (case order :in-order made :reversed (reverse made) :last-only [(last made)])
+               store     (fn [vs] (mapv (fn [[s m b]] [s m (put s b)]) vs))
+               kept      (into versions (store (butlast todo)))
+               between   @(:*disk st)
+               kept      (into kept (store [(last todo)]))]
            (cond (not (every? reads? (recent kept))) false
                  (= :drop fate) (do (reset! (:*disk st) before)
                                     (when cached (reset! (:cache st) {}))
@@ -188,6 +217,12 @@
                                         ;; the ones dropped are still in memory and share nodes with these
                                           (seq more) (recur versions more)
                                           :else true))
+                 (= :drop-last fate) (let [kept (pop kept)]
+                                       (reset! (:*disk st) between)
+                                       (when cached (reset! (:cache st) {}))
+                                       (cond (not (every? reads? (recent kept))) false
+                                             (seq more) (recur kept more)
+                                             :else true))
                  (seq more) (recur kept more)
                  :else true)))))))
 
