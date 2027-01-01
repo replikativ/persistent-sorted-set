@@ -1836,6 +1836,18 @@
   [^Branch node]
   (copy-with node (own (read-field node :children)) (own (read-field node :addresses)) (own (read-field node :_slots))))
 
+(defn to-store
+  "The node to store where `node` is to be stored: itself, or a copy if it has been stored already.
+  Mirrors JVM toStore, which says why."
+  [node]
+  (if-some [addresses (when (instance? Branch node) (read-field node :addresses))]
+    (if (loop [i 0]
+          (or (== i (arrays/alength (.-keys node)))
+              (and (some? (aget addresses i)) (recur (inc i)))))
+      (unsettled-copy node)
+      node)
+    node))
+
 (defn- buffered-form
   "`node` as a restore of its stored node with the buffered changes gives it: its addresses name
   stored nodes, and its slots hold what differs. For a child whose changes its parent buffers.
@@ -1983,9 +1995,7 @@
                                  ;; than a read in practice.
                                  c  (or (when-some [cs (read-field this :children)] (aget cs i))
                                         (await (child this storage i opts)))
-                                 ;; A copy, because storing settles a branch in place and versions
-                                 ;; that were stored before hold this one.
-                                 c  (if (instance? Branch c) (unsettled-copy c) c)]
+                                 c  (to-store c)]
                              (when-some [cs (read-field this :children)] (aset cs i c))
                              (storage/markFreed storage (aget addrs i))
                              (aset addrs i (await (node/store c storage opts)))
@@ -1995,8 +2005,9 @@
                    (loop [ws (seq flushed)]
                      (when ws
                        (let [i     (first ws)
-                             child (aget (read-field this :children) i)
+                             child (to-store (aget (read-field this :children) i))
                              sl    (when slots (aget slots i))]
+                         (aset (read-field this :children) i child)
                          (when (and sl (:anchor sl)) (storage/markFreed storage (:anchor sl)))
                          (aset addrs i (await (node/store child storage opts)))
                          (when slots (aset slots i nil))

@@ -812,6 +812,7 @@ public class PersistentSortedSet<Key, Address> extends APersistentSortedSet<Key,
             "PersistentSortedSet cannot be stored: it has no address and its root reference "
             + "was cleared. `_address == null` must imply a strongly-held root (see markDirty).");
       }
+      if (root instanceof Branch) root = ((Branch<Key, Address>) root).toStore();
       address(rootBuffer < 0 ? root.store(_storage) : root.store(_storage, rootBuffer, 0));
       _root = _settings.makeReference(root);
     }
