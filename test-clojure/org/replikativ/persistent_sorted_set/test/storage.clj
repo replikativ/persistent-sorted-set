@@ -288,19 +288,23 @@
         ltail   (loaded-ratio loaded)
         _       (is (< lrseq ltail 1.0))
 
+        ; A conj into a loaded area loads nothing. Not to be seen from the ratio: it changes if
+        ; the leaf and the branch above it are both full and split, once in some 900 times.
+        reads   (:reads @*stats)
+
         ; conj to beginning
         loaded' (conj loaded -1)
-        _       (is (= ltail (loaded-ratio loaded')))
+        _       (is (= reads (:reads @*stats)))
         _       (is (< (durable-ratio loaded') 1.0))
 
         ; conj to middle
         loaded' (conj loaded (quot size 2))
-        _       (is (= ltail (loaded-ratio loaded')))
+        _       (is (= reads (:reads @*stats)))
         _       (is (< (durable-ratio loaded') 1.0))
 
         ; conj to end
         loaded' (conj loaded Long/MAX_VALUE)
-        _       (is (= ltail (loaded-ratio loaded')))
+        _       (is (= reads (:reads @*stats)))
         _       (is (< (durable-ratio loaded') 1.0))
 
         ; conj to untouched area
