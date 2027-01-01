@@ -691,7 +691,7 @@
 
 (defn unbuffer
   "`set`, to be stored again when its stored root holds buffered changes, else `set` itself.
-   `(store (unbuffer set) {:root-buffer 0})` writes a tree without any. The content is the
+   `(store (unbuffer set) {:root-buffer 0})` writes a root without any. The content is the
    same, and a branch holding buffered changes below the root keeps them."
   [^PersistentSortedSet set]
   (.unbuffer set))

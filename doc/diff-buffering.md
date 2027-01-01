@@ -124,14 +124,22 @@ and `contains`/routing break.
   structural diff language** and no base-delta to encode; structural correctness is inherited
   unchanged from baseline PSS's tested split/merge/borrow code, and a reconstructed tree is
   structurally identical to the writer's, not merely content-equal.
-- **One diff per materialization (no merge).** Restoring a node applies *exactly one* diff:
-  the parent's slot for it if present, else the node's own durable slots (only at the very
-  commit the node was written). They never need composing: a node is buffered only when its
-  whole dirty subtree is content-only, and its in-memory slots already composed any older
-  diff with the new ops before the diff was assembled — so the diff that reaches the nearest
-  written ancestor is the **complete, accumulated** delta of the subtree and *supersedes*
-  (is a superset of) any diff baked in the node's durable object. Projection therefore
-  *installs* the parent's diff, overwriting the restored base's stored slots.
+- **A slot is relative to the child's stored object, buffers included.** A written branch below
+  the root holds changes of its own children, and its parent can hold newer ones for it. The
+  parent's slot then says only what changed since the child was written: restoring the child
+  *stacks* the slot's diff on the slots of the child's own blob, entry by entry, and the newer
+  change of an element wins (`stackDiffs`). So each change is stated once, and a commit costs
+  its own changes, not those the branch has collected. Every branch remembers the stored node
+  it was made from (`BufState.stored`, `storedAt`), which is what the difference is taken
+  against (`deltaSinceStored`). Where that is not the node the parent's slot names, because
+  another version stored the shared branch meanwhile, the branch is written in full.
+- **What a stored node further up says is never left standing by omission.** A key can return to
+  what the child's blob says while a slot above it, in an object that stays, says otherwise. The
+  difference to the blob alone would be empty. So every key that such a slot mentions is stated
+  (`restate` in `deltaSinceStored`).
+- **A search path covers every mention of a key.** The removal of a leaf's largest element is not
+  buffered, the leaf is written. So no blob, and no diff for it, has an element beyond the
+  separator that leads to it, and `erase` can rid all nodes of a key by writing one path.
 - **Anchor safety — holds WITHIN one lineage only.** A buffered child keeps its durable
   address as the anchor its diff is against; its diff is replaced wholesale each commit and
   reset when the child is finally written ⇒ apply-once, never a chain. `markFreed` is issued
@@ -193,7 +201,7 @@ store(node):
   for each dirty child cᵢ:
      if cᵢ rebalanced (structure ≠ anchor) or has no anchor:
         store(cᵢ); markFreed(old anchor); slotᵢ := ∅  # must write
-     else: cand += (i, szᵢ := diffSize of cᵢ's subtree diff, assembled nested diff)
+     else: cand += (i, szᵢ := size of diffᵢ, diffᵢ := what cᵢ changed since it was stored)
   embedded := pass                                   # BIGGEST-FIRST: buffer small, flush large
   for (i, szᵢ, diffᵢ) in cand sorted by szᵢ ASCENDING:
      if embedded + szᵢ ≤ B:
@@ -217,9 +225,8 @@ store(node):
   *passthrough* children (buffered in a prior commit, untouched now) consume budget but are
   never flushed here — flushing them would require loading their anchor.
 - All flushed/written children are **dirty this commit ⇒ resident**, so a flush never reads.
-- **The two classifications above are O(1), not a subtree walk.** Both "did `cᵢ` rebalance?" and
-  "`szᵢ` = diffSize of `cᵢ`'s subtree" are read from a single per-node aggregate, `_bufEntries` —
-  the buffered-entry count of a node's subtree, maintained by delta on the deposit return path
+- **Whether `cᵢ` rebalanced is O(1), not a subtree walk.** It is read from a per-node aggregate,
+  `_bufEntries` — what the node's own slots hold, maintained by delta on the deposit return path
   exactly like the `count` in `ĝ` (a `−1` *must-write* sentinel for a rebalanced subtree, a `−2`
   *lazy* sentinel resolved from a restored node's slots on first read, IO-free). A deposit folds
   its child's value into the parent's running total, so a rebalance's `−1` **poisons upward**
@@ -228,7 +235,8 @@ store(node):
   only intermediate nodes) would otherwise force. `_bufEntries` is in-memory only; the on-disk
   format is unchanged (it is cheaply re-derived from a slot's diff, unlike `count`, which is
   stored because deriving it needs IO). An `-ea` oracle re-walks the subtree at each store to
-  cross-check the maintained value.
+  cross-check the maintained value of a branch above leaves. The size of a dirty branch child is
+  only known when its difference is taken, which visits the children that changed.
 
 ### Restore (project the diff down, lazily, one level per deserialization)
 
@@ -245,7 +253,8 @@ materialize(node, i):                       # when child i is first descended in
   else:                                      # branch: push ONE level down, stay lazy
      base.(count, measure) := ĝ
      for (j → (dⱼ, ĝⱼ, mkⱼ)) in d:           # install each grandchild's slot AND
-        base.slots[j] := (dⱼ, ĝⱼ); base.pⱼ := mkⱼ   #   repair its separator from the stored max-key
+        base.slots[j] := (base.slots[j].d ⊕ dⱼ, ĝⱼ)  #   stack it on what base's own blob holds,
+        base.pⱼ := mkⱼ                              #   repair its separator from the stored max-key
 ```
 
 - **Leaf application is batch, never op-by-op.** A buffered child changed content only ⇒ its
@@ -302,7 +311,7 @@ The leaf-diff has **two forms**, and the distinction is load-bearing:
   tx-only replace's `Absent(old)+Present(new)` would merge into one and lose the removal, leaving
   a stale element after restore. Two vectors round-trip losslessly regardless of element equality.
 
-`Branch.slotsForStorage`/`assembleNested` convert leaf-diffs to the wire form on store
+`Branch.slotsForStorage`/`deltaSinceStored` convert leaf-diffs to the wire form on store
 (`leafDiffForStorage`); `projectLeaf`/`depositKV`/`diffSize` accept both. Branch-diffs are keyed
 by integer child-index, never by an element, so they have no such hazard.
 
@@ -462,7 +471,10 @@ and the library cannot detect that capability through the `IStorage` protocol.
 content-addressed backend (e.g. konserve, which hashes values with hasch) gives the same
 logical tree the same node addresses on both JVM and ClojureScript: dedup works and the
 per-node hashes are stable merkle pointers. The stress suite exercises this on both platforms
-(build + mutate + store twice under a hasch-addressed storage ⇒ identical address sets).
+(build + mutate + store twice under a hasch-addressed storage ⇒ identical address sets). One
+exception: replacing an element by an equal one can be stated on one platform and not on the
+other, because elements are told apart by identity, which JavaScript does not have for numbers
+and strings. Both read the same.
 
 ## Configuration
 
@@ -472,30 +484,42 @@ per-node hashes are stable merkle pointers. The stress suite exercises this on b
   `org.replikativ.persistent-sorted-set/default-diff-buf-size`.
 - Only enable it with a **slots-aware `IStorage`** (see the storage contract above).
 - Readers without diff-buf support cannot read slot-bearing objects, so a consumer should
-  bump its store/version guard when it starts writing them.
+  bump its store/version guard when it starts writing them. The same holds for this library
+  before 0.5.159 and a tree with changes in branches below the root: it took a parent's slot for
+  all changes of the child, and would miss those that only the child's own blob has. The other
+  way round is fine: slots that repeat what the child holds stack to the same content.
 
 `B` (the per-node budget, in diff *entries*) trades buffering depth against object size and
 cold-reconstruction cost: larger `B` buffers more commits before a flush but bloats every
 object and slows cold reads; smaller `B` does the reverse. When a node overflows, eviction is
 **biggest-first** (flush the largest dirty diffs, keep the small ones) — see *Store*.
 
-### Holding every change in the root
+### Holding most changes in the root
 
-`(store set {:root-buffer n})` replaces the budget for one call: the root keeps up to `n`
-changes and the branches below it none. It is for a storage that does not write the root as an
-object each time, but as its difference to an earlier root (a log of commits between two
-checkpoints, say):
+`(store set {:root-buffer n :branch-buffer m})` replaces the budget for one call: the root keeps
+up to `n` changes and each branch below it up to `m`, by default none. It is for a storage that
+does not write the root as an object each time, but as its difference to an earlier root (a log
+of commits between two checkpoints, say). A commit that changes no structure then writes nothing
+but that difference, however many leaves it touches, and a checkpoint moves what does not fit
+any more one level down.
 
-- a commit that changes no structure then writes nothing but that difference, however many
-  leaves it touches, and
-- a checkpoint, `(store (unbuffer set) {:root-buffer 0})`, writes each changed leaf once. A
-  set that is stored already is not stored again, which is why `unbuffer` is needed for one
-  whose root still holds changes.
+Give `n` room for all changes between two checkpoints: a root that overflows writes a branch in
+nearly every later commit. `m` decides how many changes share the writing of a leaf. With `m = 0`
+each leaf that leaves the root's buffer is written, which in a large tree is a leaf for almost
+every change. Measured on a tree of 4 million elements with nodes of 64 and `n = 256`, after
+random replacements in commits of 128: 1.90 nodes written for each with `m = 0`, 0.45 with 128 and
+0.27 with 256.
 
-Give `n` room for all changes between two checkpoints. A root that overflows writes its child
-with the most changes, which in a tree of three levels is a whole branch and its leaves, and
-it does so again in nearly every later commit: on 200,000 elements that cost six times the
-bytes of a checkpoint every 50 commits.
+`(store (unbuffer set) {:root-buffer 0})` empties the root's buffer. A set that is stored already
+is not stored again, which is why `unbuffer` is needed for one whose root still holds changes.
+
+### Erasing a key
+
+A removed element can stay on disk: in a leaf whose change is buffered, and in the buffers that
+name it. `(erase set key)` removes a key and marks the nodes on its path to be written in full, so
+that no node of the stored result mentions it. Buffered changes of other keys stay where they are.
+It works for a key that was removed before as well. The nodes of older versions are not touched;
+they go when the storage collects them.
 
 ## Cost and trade-offs
 

@@ -204,6 +204,19 @@
   ([^BTSet set key arg]      (btset/disjoin set key arg))
   ([^BTSet set key cmp opts] (btset/disjoin set key cmp opts)))
 
+(defn erase
+  "`set` without `key`, and once it is stored, no node of it mentions `key`. [[disj]] does not
+   promise that with `:diff-buf-size`: a removal can be buffered while the node that has the
+   key stays. Also for a key that is not in `set` any more. `cmp` has to tell `key` from every
+   other element. Versions stored before keep their nodes, until they are collected.
+
+   Returns the set by default, a continuation yielding it when `{:sync? false}`."
+  ([^BTSet set key]          (btset/erase set key (.-comparator set) {:sync? true}))
+  ([^BTSet set key arg]      (if (fn? arg)
+                               (btset/erase set key arg {:sync? true})
+                               (btset/erase set key (.-comparator set) arg)))
+  ([^BTSet set key cmp opts] (btset/erase set key cmp opts)))
+
 (defn replace
   "Replace an existing key with a new key at the same logical position.
    The comparator must return 0 for both old-key and new-key.
@@ -381,17 +394,20 @@
 
    With `:diff-buf-size` a stored branch can hold changes of its children instead of having
    them written, up to that many. `:root-buffer n` in `opts` changes where they are held, for
-   this call: up to `n` in the root and none in the branches below it. A storage that keeps
-   the root elsewhere, say as a difference to an earlier one, then writes no other node for
-   most changes, and `:root-buffer 0` writes a tree without any buffered change. A set that
-   is stored already is not stored again; see `unbuffer`."
+   this call: up to `n` in the root, and up to `:branch-buffer` (default 0) in each branch
+   below it. A storage that keeps the root elsewhere, say as a difference to an earlier one,
+   then writes no other node for most changes. What the root holds for a branch comes on top of
+   what the stored branch holds itself, so a change is stated once, and moves down a level when
+   the buffer above is full. `:root-buffer 0` buffers no change of this call; branches that did
+   not change keep what they hold. A set that is stored already is not stored again; see
+   `unbuffer`, and `erase` for a key that must not stay in any node."
   ([^BTSet set] (btset/store set {:sync? true}))
   ([^BTSet set arg] (btset/store set arg))
   ([^BTSet set storage opts] (btset/store set storage opts)))
 
 (defn unbuffer
   "`set`, to be stored again when its stored root holds buffered changes, else `set` itself.
-   `(store (unbuffer set) {:root-buffer 0})` writes a tree without any. The content is the
+   `(store (unbuffer set) {:root-buffer 0})` writes a root without any. The content is the
    same, and a branch holding buffered changes below the root keeps them.
 
    Returns the set by default, a continuation yielding it when `{:sync? false}`: the root

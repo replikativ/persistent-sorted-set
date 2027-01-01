@@ -1,15 +1,18 @@
 (ns org.replikativ.persistent-sorted-set.test.stacked-buffers
   "`store` with `:root-buffer` and `:branch-buffer`: every branch holds changes of its own, and
    what a parent holds for a branch comes on top of them."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.test :refer [deftest is #?(:cljs async)]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             [org.replikativ.persistent-sorted-set :as set]
             [org.replikativ.persistent-sorted-set.cbor :as pss-cbor]
             [org.replikativ.persistent-sorted-set.impl.nodes :as nodes]
-            [boring.core :as boring])
-  (:import [org.replikativ.persistent_sorted_set IStorage]))
+            [boring.core :as boring]
+            #?@(:cljs [[is.simm.partial-cps.async :as pcps :refer [await] :include-macros true]
+                       [org.replikativ.persistent-sorted-set.btset :refer [BTSet]]
+                       [org.replikativ.persistent-sorted-set.impl.storage :refer [IStorage]]]))
+  #?(:clj (:import [org.replikativ.persistent_sorted_set IStorage PersistentSortedSet])))
 
 (def ^:private registry
   (-> (boring/tag-registry)
@@ -19,19 +22,21 @@
 ;; `cache`: the nodes written and read, shared by address as Datahike does it
 (defrecord Disk [*disk cache]
   IStorage
-  (store [_ node]
+  (store [_ node #?(:cljs opts)]
     (let [addr (random-uuid)]
       (swap! *disk assoc addr (boring/encode node {:registry registry}))
       (when cache (swap! cache assoc addr node))
-      addr))
+      #?(:clj addr :cljs (if (false? (:sync? opts)) (pcps/async addr) addr))))
   (accessed [_ _addr] nil)
-  (restore [_ addr]
+  #?(:cljs (delete [_ _addrs] nil))
+  (restore [_ addr #?(:cljs opts)]
     (assert (@*disk addr) "a node that is not stored")
-    (or (when cache (@cache addr))
-        (let [node (boring/decode (@*disk addr) {:registry registry})]
-          (when cache (swap! cache assoc addr node))
-          node)))
+    (let [node (or (when cache (@cache addr)) (boring/decode (@*disk addr) {:registry registry}))]
+      (when cache (swap! cache assoc addr node))
+      #?(:clj node :cljs (if (false? (:sync? opts)) (pcps/async node) node))))
   (markFreed [_ _addr] nil) (isFreed [_ _addr] false) (freedInfo [_ _addr] nil))
+
+(def ^:private cases #?(:clj 400 :cljs 100))
 
 (def ^:private dbs 16)
 (def ^:dynamic *bf* 8)   ; 4 makes trees of five levels and more
@@ -44,10 +49,13 @@
 
 (defn- elements [ks] (map #(vector % 0) ks))
 
-(defn- cold "Reopened from the bytes." [addr st]
-  (set/restore-by by-key addr (->Disk (:*disk st) nil) {:branching-factor *bf* :diff-buf-size dbs}))
+(defn- warm [addr st]
+  (let [opts {:comparator by-key :branching-factor *bf* :diff-buf-size dbs}]
+    #?(:clj (set/restore-by by-key addr st opts) :cljs (set/restore addr st opts))))
 
-(defn- warm [addr st] (set/restore-by by-key addr st {:branching-factor *bf* :diff-buf-size dbs}))
+(defn- cold "Reopened from the bytes." [addr st] (warm addr (->Disk (:*disk st) nil)))
+
+(defn- stored? [s] (some? #?(:clj (.-_address ^PersistentSortedSet s) :cljs (.-address ^BTSet s))))
 
 (defn- blobs [st addr]
   (let [blob (nodes/node->blob (boring/decode (@(:*disk st) addr) {:registry registry}))]
@@ -75,20 +83,21 @@
        (= (count (filter #(<= 300 % 900) (keys model))) (set/count-slice s [300] [900]))))
 
 (deftest a-commit-states-only-its-own-change
-  (let [st    (->Disk (atom {}) nil)
-        base  (into (empty-set st) (elements (range 0 4000 2)))
-        _     (set/store base st {:root-buffer 0})
-        ;; the root passes its changes on to the branches below
-        s     (into base (elements (range 1 4000 100)))
-        a1    (set/store s st {:root-buffer 0 :branch-buffer 1000})
-        n     (count @(:*disk st))
-        s2    (conj (warm a1 st) [1003 1])
-        a2    (set/store s2 st {:root-buffer 1000 :branch-buffer 1000})
-        [root & below] (blobs st a2)]
-    (is (pos? (reduce + (map held below))))
-    (is (= 1 (held root)) "and not what the branch holds already")
-    (is (= (inc n) (count @(:*disk st))))
-    (is (= (vec s2) (vec (cold a2 st))))))
+  (doseq [reopened? [true false]]
+    (let [st    (->Disk (atom {}) nil)
+          base  (into (empty-set st) (elements (range 0 4000 2)))
+          _     (set/store base st {:root-buffer 0})
+          ;; the root passes its changes on to the branches below
+          s     (into base (elements (range 1 4000 100)))
+          a1    (set/store s st {:root-buffer 0 :branch-buffer 1000})
+          n     (count @(:*disk st))
+          s2    (conj (if reopened? (warm a1 st) s) [1003 1])
+          a2    (set/store s2 st {:root-buffer 1000 :branch-buffer 1000})
+          [root & below] (blobs st a2)]
+      (is (pos? (reduce + (map held below))))
+      (is (= 1 (held root)) "and not what the branch holds already")
+      (is (= (inc n) (count @(:*disk st))) "only the root is written")
+      (is (= (vec s2) (vec (cold a2 st)))))))
 
 (defn- recent "The first versions and the last ones." [vs] (if (< (count vs) 7) vs (into (subvec vs 0 2) (subvec vs (- (count vs) 4)))))
 
@@ -119,7 +128,7 @@
                model (if transient?
                        (reduce (fn [m [op k]] (if (= :+ op) (cond-> m (not (m k)) (assoc k 0)) (dissoc m k))) model ops)
                        (change-model model ops))
-               fresh? (nil? (.-_address ^org.replikativ.persistent_sorted_set.PersistentSortedSet s))
+               fresh? (not (stored? s))
                addr  (set/store s st {:root-buffer rb :branch-buffer bb})
                kept  (conj older [addr model])]
            (cond (not (same? model s)) false
@@ -144,7 +153,7 @@
       (is (= (vec s) (vec (cold a st)))))))
 
 (deftest every-version-reads-as-it-was-written
-  (let [r (tc/quick-check 400 rounds-hold)]
+  (let [r (tc/quick-check cases rounds-hold)]
     (is (:pass? r) (pr-str (select-keys r [:shrunk :seed])))))
 
 (def ^:private forks-hold
@@ -183,7 +192,7 @@
                  :else true)))))))
 
 (deftest versions-that-share-nodes-do-not-depend-on-each-other
-  (let [r (tc/quick-check 400 forks-hold)]
+  (let [r (tc/quick-check cases forks-hold)]
     (is (:pass? r) (pr-str (select-keys r [:shrunk :seed])))))
 
 (defn- mentioned "Every key that a node says anything about: elements, separators, buffered changes." [st addr]
@@ -224,7 +233,7 @@
                  :else true)))))))
 
 (deftest an-erased-key-is-in-no-node
-  (let [r (tc/quick-check 400 erased-keys-are-gone)]
+  (let [r (tc/quick-check cases erased-keys-are-gone)]
     (is (:pass? r) (pr-str (select-keys r [:shrunk :seed])))))
 
 (deftest erasing-leaves-other-buffered-changes-where-they-are
@@ -240,3 +249,30 @@
     (is (= (+ n level 1) (count @(:*disk st))) "one path")
     (is (< 150 (reduce + (map held (blobs st a)))))
     (is (not ((mentioned st a) 1000)))))
+
+#?(:cljs
+   (deftest the-async-path-holds-too
+     (async done
+            ((pcps/async
+              (let [st   (->Disk (atom {}) nil)
+                    a    {:sync? false}
+                    base (into (empty-set st) (elements (range 0 4000 2)))
+                    _    (set/store base st {:root-buffer 0})]
+                (loop [s base, model (into (sorted-map) (elements (range 0 4000 2))), i 0, gone #{}]
+                  (let [k    (* 2 (mod (* 677 i) 2000))
+                        s    (await (set/conj s [(inc k) i] by-key a))
+                        s    (await (set/disj s [(mod (* 4 k) 4000)] by-key a))
+                        e    (mod (+ k 50) 4000)
+                        s    (if (zero? (mod i 5)) (await (set/erase s [e] by-key a)) s)
+                        gone (cond-> (disj gone (inc k)) (zero? (mod i 5)) (conj e))
+                        model (cond-> (dissoc (if (model (inc k)) model (assoc model (inc k) i)) (mod (* 4 k) 4000))
+                                (zero? (mod i 5)) (dissoc e))]
+                    (if (pos? (mod i 10))
+                      (recur s model (inc i) gone)
+                      (let [addr (await (set/store s st (merge a {:root-buffer 12 :branch-buffer 30})))
+                            s    (cold addr st)]
+                        (is (= (seq model) (seq s)) (str "after " i))
+                        (is (not-any? gone (mentioned st addr)))
+                        (when (< i 300) (recur s model (inc i) gone))))))))
+             (fn [_] (done))
+             (fn [e] (is (nil? e)) (done))))))
