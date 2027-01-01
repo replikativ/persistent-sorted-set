@@ -1,11 +1,29 @@
 # Unreleased
 
+- **Every branch keeps buffered changes of its own.** A branch below the root used to lose its
+  buffer whenever its parent buffered a change for it: the parent's slot repeated everything,
+  grew with each commit and soon did not fit. Now what the parent holds comes on top of what the
+  stored branch holds, and each change is stated once. `store` takes `:branch-buffer m` next to
+  `:root-buffer` for how much each branch below the root may hold. On large trees this writes
+  several times fewer nodes for random updates, see `doc/diff-buffering.md`. Trees written before
+  read as they did. **A version before this one misreads trees written with `:diff-buf-size` above
+  0 by this one**, so upgrade all readers first. Not on Jolt, which does not buffer changes.
+
+- **Two old mistakes with `:diff-buf-size` above 0 are fixed.** In ClojureScript, an element
+  replaced twice by elements that are equal but differ could come back in its older form after
+  a restore. On the JVM, a write with a `:leaf-processor` to a tree whose buffered changes are
+  all below the root dropped some of them; now it is refused, as it was for changes in the root.
+
+- **`erase` removes a key from every node.** With `:diff-buf-size` above 0 a removed element stays
+  in its stored leaf until that is written. `(erase set key)` writes the nodes on the key's path,
+  so that none of the stored result mentions it, also for a key that was removed before. Not on
+  Jolt.
+
 - **`store` can hold all buffered changes in the root.** `(store set {:root-buffer n})` keeps
   up to `n` changes in the root and none in the branches below it, whatever `:diff-buf-size`
   is. A storage that writes the root as a difference to an earlier one then writes no other
   node for most commits. `(unbuffer set)` lets a stored set be stored again, and
-  `{:root-buffer 0}` then writes a tree without any buffered change. Not on Jolt, which does
-  not buffer changes.
+  `{:root-buffer 0}` then empties the root's buffer. Not on Jolt, which does not buffer changes.
 
 - **Storing a set no longer changes versions it shares branches with.** With `:diff-buf-size`
   above 0, a branch whose changes its parent buffers is not written, and it stayed in memory

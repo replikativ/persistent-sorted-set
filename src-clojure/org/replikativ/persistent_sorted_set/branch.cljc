@@ -29,7 +29,8 @@
      (bufferEntries []) (bufferEntries [v])
      (projectionComparator []) (projectionComparator [v])
      (childMeasures []) (childMeasures [v])
-     (lazyMeasureRecord []) (lazyMeasureRecord [v])))
+     (lazyMeasureRecord []) (lazyMeasureRecord [v])
+     (storedNode []) (storedNode [v])))
 
 ;; diff-buf (mirrors JVM Branch):
 ;;   `_slots`      — per-child buffered diff (nil unless diff-buf-size > 0). Read/projection
@@ -52,15 +53,20 @@
 ;;                   content-only successor of such a node (it may be buffered in its parent
 ;;                   instead of written). Cleared only where the node itself is written.
 ;;                   `measure-census` and `remeasure` have to know.
+;;   `_stored`      — [address slots] of the stored node this one was made from, slots being
+;;                   what its blob holds (an array never written to, or nil). nil when there is
+;;                   none or it is not known. A parent buffers a branch child as the difference
+;;                   to exactly that node (`delta-since-stored`). Every content-only successor
+;;                   takes it along; a structural change, which has to write the node, drops it.
 (deftype Branch
          #?(:cljs [^number level keys ^:mutable children ^:mutable addresses ^:mutable ^number subtree-count
                    ^:mutable _measure settings ^:mutable _slots ^:mutable _bufEntries ^:mutable _projCmp
-                   ^:mutable _childMeasures ^:mutable _cmLazy]
+                   ^:mutable _childMeasures ^:mutable _cmLazy ^:mutable _stored]
             :clj [level ^objects keys ^:unsynchronized-mutable children ^:unsynchronized-mutable addresses
                   ^:unsynchronized-mutable subtree-count ^:unsynchronized-mutable _measure settings
                   ^:unsynchronized-mutable _slots ^:unsynchronized-mutable _bufEntries
                   ^:unsynchronized-mutable _projCmp ^:unsynchronized-mutable _childMeasures
-                  ^:unsynchronized-mutable _cmLazy])
+                  ^:unsynchronized-mutable _cmLazy ^:unsynchronized-mutable _stored])
   #?@(:jolt []
       :clj [BranchState
             (children [_] children)
@@ -80,7 +86,9 @@
             (childMeasures [_] _childMeasures)
             (childMeasures [_ v] (set! _childMeasures v))
             (lazyMeasureRecord [_] _cmLazy)
-            (lazyMeasureRecord [_ v] (set! _cmLazy v))])
+            (lazyMeasureRecord [_ v] (set! _cmLazy v))
+            (storedNode [_] _stored)
+            (storedNode [_ v] (set! _stored v))])
   Object
   (toString [_] (#?(:cljs pr-str* :clj pr-str) {:level level :keys (vec keys)}))
   INode
@@ -157,7 +165,7 @@
                        new-addrs
                        new-sc
                        new-measure
-                       settings nil 0 _projCmp nil false)]
+                       settings nil 0 _projCmp nil false nil)]
       (when (and (some? _childMeasures) (some? (read-field next :_childMeasures)))
         (install-measures! nb (:measure settings)
                            (arrays/aconcat _childMeasures (read-field next :_childMeasures)) new-measure))
@@ -202,8 +210,8 @@
                                  (reduced nil)))))
                          (measure/identity-measure measure-ops)
                          p1))
-            b0 (->Branch level (arrays/aget ks 0) p0 (when as (arrays/aget as 0)) sc0 m0 settings nil 0 _projCmp nil false)
-            b1 (->Branch level (arrays/aget ks 1) p1 (when as (arrays/aget as 1)) sc1 m1 settings nil 0 _projCmp nil false)]
+            b0 (->Branch level (arrays/aget ks 0) p0 (when as (arrays/aget as 0)) sc0 m0 settings nil 0 _projCmp nil false nil)
+            b1 (->Branch level (arrays/aget ks 1) p1 (when as (arrays/aget as 1)) sc1 m1 settings nil 0 _projCmp nil false nil)]
         ;; the two records, cut where the children were cut
         (when (and (some? _childMeasures) (some? (read-field next :_childMeasures)))
           (let [cms (util/merge-n-split _childMeasures (read-field next :_childMeasures))]
@@ -406,28 +414,73 @@
             {:absent [] :present []}
             diff)))
 
+(defn- put
+  "`m` with `v` at `k`. `assoc` on a sorted map keeps the value it has if the new one is equal, and
+  elements that are equal can differ. The JVM compares by identity there."
+  [m k v]
+  (if (contains? m k) (assoc (dissoc m k) k v) (assoc m k v)))
+
+(defn- apply-leaf-diff [m diff]
+  (cond
+    (nil? diff)    m
+    (sorted? diff) (reduce (fn [m e] (put m (key e) (val e))) m (seq diff))
+    :else          (as-> m m
+                     (reduce (fn [m el] (put m el ABSENT)) m (:absent diff))
+                     (reduce (fn [m el] (put m el el)) m (:present diff)))))
+
+(defn- leaf-diff-as-map
+  "A leaf's buffered changes as a map under `cmp`, whichever form they have."
+  [diff cmp]
+  (if (sorted? diff) diff (apply-leaf-diff (sorted-map-by cmp) diff)))
+
+(defn- stack-diffs
+  "`over` on top of `under`, two differences of a child at `child-level` of which `over` is the
+  later one. A later change of a key replaces the earlier one. Mirrors JVM stackDiffs."
+  [under over child-level cmp]
+  (cond
+    (nil? under) over
+    (nil? over)  under
+    (== child-level 0) (apply-leaf-diff (leaf-diff-as-map under cmp) over)
+    :else
+    (reduce (fn [out [i o]]
+              (if-some [u (get out i)]
+                (let [d (stack-diffs (:diff u) (:diff o) (dec child-level) cmp)]
+                  ;; Inside a nested difference a leaf's changes always have the form they are stored in.
+                  (assoc out i (assoc o :diff (if (== child-level 1) (leaf-diff->storage d) d))))
+                (assoc out i o)))
+            under over)))
+
 (defn- project-leaf
-  "Apply a leaf-diff to a durable leaf in one pass: merge the durable keys with the diff
-  (Present upserts the element, Absent removes) under the set's comparator, emitting the
-  result elements in key order. Mirrors JVM Branch.projectLeaf. IO-free (no split/merge).
-  Handles both the live form (sorted-map {element -> element|ABSENT}) and the restored storage
-  form {:absent [el…] :present [el…]}."
+  "Apply a leaf-diff to a durable leaf: the durable keys with the diff on top (Present takes the
+  place of an element that compares as equal or is put in, Absent removes) under the set's
+  comparator, in key order. IO-free (no split/merge). With buffers in every branch nearly every
+  leaf has a few changes, so this searches each change in the leaf and copies the runs between
+  them. Mirrors JVM Branch.projectLeaf."
   [base diff cmp]
-  (let [bkeys (.-keys base)
-        n     (arrays/alength bkeys)
-        m0    (loop [i 0, acc (sorted-map-by cmp)]
-                (if (< i n)
-                  (recur (inc i) (assoc acc (arrays/aget bkeys i) (arrays/aget bkeys i)))
-                  acc))
-        m1    (if (sorted? diff)
-                (reduce (fn [acc e]
-                          (let [k (key e), v (val e)]
-                            (if (= v ABSENT) (dissoc acc k) (assoc acc v v))))
-                        m0 (seq diff))
-                (as-> m0 acc
-                  (reduce (fn [a el] (dissoc a el)) acc (:absent diff))
-                  (reduce (fn [a el] (assoc a el el)) acc (:present diff))))]
-    (leaf/->Leaf (into-array (vals m1)) (.-settings base) nil)))
+  (let [old     (.-keys base)
+        len     (arrays/alength old)
+        changes (leaf-diff-as-map diff cmp)
+        size    (+ len (count changes))
+        out     (arrays/make-array size)]
+    (loop [cs (seq changes), from 0, n 0]       ; next element of the leaf, of the result
+      (if cs
+        (let [k  (key (first cs))
+              v  (val (first cs))
+              at (loop [lo from, hi len]
+                   (if (< lo hi)
+                     (let [mid (quot (+ lo hi) 2)]
+                       (if (neg? (cmp (arrays/aget old mid) k)) (recur (inc mid) hi) (recur lo mid)))
+                     lo))
+              n  (+ n (- at from))]
+          (arrays/acopy old from at out (- n (- at from)))
+          (let [from (if (and (< at len) (zero? (cmp (arrays/aget old at) k))) (inc at) at)]
+            (if (= v ABSENT)
+              (recur (next cs) from n)
+              (do (arrays/aset out n v)          ; the value carries the current element
+                  (recur (next cs) from (inc n))))))
+        (let [total (+ n (- len from))]
+          (arrays/acopy old from len out n)
+          (leaf/->Leaf (if (== total size) out (arrays/slice out 0 total)) (.-settings base) nil))))))
 
 (defn- project-branch
   "Push one level down onto a COPY — never mutate `base`. Mirrors JVM
@@ -453,16 +506,19 @@
   The copy aliases base's `addresses` — read-only by the shared-snapshot
   contract — and takes the PARENT's projection comparator, since that is whose
   diff is being projected."
-  [^Branch base sl proj-cmp]
+  [^Branch base sl proj-cmp address]
   (let [diff      (:diff sl)
         base-keys (.-keys base)
         base-addr (read-field base :addresses)
         new-keys  (arrays/aclone base-keys)
-        slots     (arrays/make-array (arrays/alength base-keys))]
+        own-slots (read-field base :_slots)
+        slots     (if own-slots (arrays/aclone own-slots) (arrays/make-array (arrays/alength base-keys)))]
     (doseq [[k entry] (seq diff)]
       (let [i  (int k)
             mk (:max-key entry)]
-        (aset slots i {:diff    (:diff entry)
+        ;; On top of what the base holds itself for this grandchild. Stores written before slots
+        ;; were relative to the child's blob repeat all of that here; stacking gives the same.
+        (aset slots i {:diff    (stack-diffs (:diff (aget slots i)) (:diff entry) (dec (.-level base)) proj-cmp)
                        :count   (long (:count entry))
                        :measure (:measure entry)
                        :anchor  (arrays/aget base-addr i)})   ; anchor = grandchild's durable address
@@ -487,7 +543,8 @@
               (long (:count sl))                      ; ĝ.count — no child summing
               (:measure sl)                           ; ĝ.measure
               (.-settings base) slots -2 proj-cmp
-              (projected-measures base slots) (boolean (read-field base :_cmLazy)))))
+              (projected-measures base slots) (boolean (read-field base :_cmLazy))
+              [address own-slots])))
 
 (defn- carry-salt
   "`copy` with the salt of `base`, for a copy that is still the node that is stored. See
@@ -541,7 +598,7 @@
              ;; a buffered leaf in another order, and an order-sensitive measure with it:
              ;; the copy starts unknown and refills.
                           (when (nil? (read-field base :_slots)) (read-field base :_childMeasures))
-                          (boolean (read-field base :_cmLazy))))))
+                          (boolean (read-field base :_cmLazy)) (read-field base :_stored)))))
 
 (defn stamp-proj-cmp
   "Seed `node`'s projection comparator, or return a COPY when it already carries a different
@@ -557,17 +614,46 @@
         (identical? cur proj-cmp) b
         :else (with-proj-cmp b proj-cmp)))))
 
+(defn- copy-with [^Branch node children addresses slots]
+  (->Branch (.-level node) (.-keys node) children addresses
+            (read-field node :subtree-count) (read-field node :_measure) (.-settings node)
+            slots (read-field node :_bufEntries) (read-field node :_projCmp)
+            (read-field node :_childMeasures) (boolean (read-field node :_cmLazy)) (read-field node :_stored)))
+
+(defn- own [arr] (when (some? arr) (arrays/aclone arr)))
+
+(defn unsettled-copy
+  "A copy of `node` with per-child arrays of its own, which `store` writes into. For a node that
+  versions stored before hold too."
+  [^Branch node]
+  (copy-with node (own (read-field node :children)) (own (read-field node :addresses)) (own (read-field node :_slots))))
+
+(defn- stored-as
+  "`node`, knowing that it is what `address` holds. The node a storage returns is shared, and it
+  may be one that was stored twice; then the answer is a copy. Mirrors JVM storedAs."
+  [node address]
+  (if-not (and (instance? Branch node) (pos? (or (:diff-buf-size (.-settings node)) 0)))
+    node
+    (let [[at] (read-field node :_stored)
+          stored [address (own (read-field node :_slots))]]
+      (cond
+        (nil? at)      (do (write-field! node :_stored stored) node)
+        (= at address) node
+        :else          (let [copy (carry-salt node (unsettled-copy node))]
+                         (write-field! copy :_stored stored)
+                         copy)))))
+
 (defn- project-child
   "Project a freshly-restored child against this parent's buffered slot (if any). Returns
   `base` unchanged when there is no diff to apply. Mirrors the JVM Branch.child push-down."
-  [^Branch node storage idx base]
+  [^Branch node addr idx base]
   (let [sl (when (some? (read-field node :_slots)) (aget (read-field node :_slots) idx))]
     (if (and sl (some? (:diff sl)))
       ;; project with THIS leaf-parent's _projCmp (the set's stable comparator), never the
       ;; operation/navigation comparator that drove the descent. Mirrors JVM Branch.child.
       (if (instance? #?(:cljs leaf/Leaf :clj org.replikativ.persistent_sorted_set.leaf.Leaf) base)
         (project-leaf base (:diff sl) (read-field node :_projCmp))
-        (project-branch base sl (read-field node :_projCmp)))
+        (project-branch base sl (read-field node :_projCmp) addr))
       base)))
 
 (defn ensure-children
@@ -636,8 +722,8 @@
                      (assert (some? storage) "expected storage")
                      (let [restored (await (storage/restore storage addr opts))
                            ;; Storage can share a node across sets with different comparators.
-                           base (stamp-proj-cmp restored (read-field node :_projCmp))
-                           child (project-child node storage idx base)]
+                           base (stored-as (stamp-proj-cmp restored (read-field node :_projCmp)) addr)
+                           child (project-child node addr idx base)]
                        (arrays/aset (ensure-children node) idx child)
                        child)))))))
 
@@ -803,14 +889,7 @@
                               (== (.-level node) 1)
                               ;; leaf child: accumulate net-latest-wins, rebuilding a _projCmp-sorted
                               ;; map from a restored storage-form diff {:absent [..] :present [..]}.
-                              (let [pd (when prev (:diff prev))
-                                    d  (cond
-                                         (sorted? pd) pd
-                                         (map? pd)    (as-> (sorted-map-by pcmp) d
-                                                        (reduce (fn [d el] (assoc d el ABSENT)) d (:absent pd))
-                                                        (reduce (fn [d el] (assoc d el el)) d (:present pd)))
-                                         :else        (sorted-map-by pcmp))]
-                                (reduce (fn [d [k v]] (assoc d k v)) d kvs))
+                              (reduce (fn [d [k v]] (put d k v)) (leaf-diff-as-map (:diff prev) pcmp) kvs)
                               ;; branch child: anchor marker (nested diff derived at store)
                               :else nil)
                      cnt     (await (child-count node storage i opts))
@@ -821,7 +900,9 @@
                      new-be  (cond
                                (nil? anchor)        0                 ; written wholesale ⇒ no budget
                                (== (.-level node) 1) (count diff)      ; leaf-diff entry count
-                               :else                (buf-entries c))   ; child subtree total (-1 if it rebalanced)
+                               ;; -1 if the child has to be written (it rebalanced); what it costs here
+                               ;; otherwise is only known when `store` works out its difference
+                               :else                (if (== -1 (read-field c :_bufEntries)) -1 0))
                      ;; resolve our running total and the old slot's contribution BEFORE overwriting
                      ;; slot i (buf-entries may sum over the slots, which still hold prev here).
                      cur     (buf-entries node)
@@ -1106,7 +1187,7 @@
                                         (read-field node :subtree-count) (read-field node :_measure) (.-settings node)
                                         new-slots (if (diff-buf? node) -1 0) (read-field node :_projCmp)
                                        ;; a remeasured child holds the same elements
-                                        (read-field node :_childMeasures) false)
+                                        (read-field node :_childMeasures) false nil)
                            cm (await (ensure-child-measures nb storage measure-ops opts))
                            m  (fold-measures measure-ops cm)]
                        (write-field! nb :_cmLazy false)       ; this node is written, record and all
@@ -1156,7 +1237,7 @@
                                         (read-field node :subtree-count) (read-field node :_measure) (.-settings node)
                                         new-slots (if (diff-buf? node) -1 0) (read-field node :_projCmp)
                                        ;; a recounted child holds the same elements
-                                        (read-field node :_childMeasures) (boolean (read-field node :_cmLazy)))]
+                                        (read-field node :_childMeasures) (boolean (read-field node :_cmLazy)) nil)]
                        ;; The children are counted now (below a leaf-parent they are leaves,
                        ;; which always are), so this is a sum; it reads the leaves of a
                        ;; leaf-parent that was unknown.
@@ -1180,7 +1261,7 @@
             new-sc (if (>= old-sc 0) (inc old-sc) -1)
             m      (when (and measure-ops (some? (read-field this :_measure)))
                      (measure/merge-measure measure-ops (read-field this :_measure) (measure/extract measure-ops key)))]
-        (arrays/array (install-measures! (->Branch lvl new-keys new-children new-addrs new-sc m settings nil 0 (read-field this :_projCmp) nil (boolean (read-field this :_cmLazy)))
+        (arrays/array (install-measures! (->Branch lvl new-keys new-children new-addrs new-sc m settings nil 0 (read-field this :_projCmp) nil (boolean (read-field this :_cmLazy)) nil)
                                          ;; unknown rather than `m` when the record cannot be spliced: appending
                                          ;; the key's measure is right only for a commutative merge
                                          measure-ops cm-ins nil)))
@@ -1198,7 +1279,7 @@
                                      (if (some? cs) (measure/merge-measure measure-ops acc cs) (reduced nil)))))
                                (measure/identity-measure measure-ops) cseg))
                 sc   (try-compute-subtree-count-from-children cseg l)]
-            (recur (conj! out (install-measures! (->Branch lvl kseg cseg aseg sc m settings nil 0 (read-field this :_projCmp) nil false)
+            (recur (conj! out (install-measures! (->Branch lvl kseg cseg aseg sc m settings nil 0 (read-field this :_projCmp) nil false nil)
                                                  measure-ops (when cm-ins (arrays/slice cm-ins pos (+ pos l))) m))
                    (+ pos l) (next ls)))
           (arrays/into-array (persistent! out)))))))
@@ -1279,7 +1360,7 @@
                                  new-measure (when (and measure-ops (some? (read-field this :_measure)))
                                                (measure/merge-measure measure-ops (read-field this :_measure) (measure/extract measure-ops key)))
                                  nb (install-measures!
-                                     (->Branch (.-level this) new-keys new-children new-addrs new-sc new-measure (.-settings this) nil 0 (read-field this :_projCmp) nil (boolean (read-field this :_cmLazy)))
+                                     (->Branch (.-level this) new-keys new-children new-addrs new-sc new-measure (.-settings this) nil 0 (read-field this :_projCmp) nil (boolean (read-field this :_cmLazy)) nil)
                                      ;; unknown, not the appended `new-measure`, when the record cannot be spliced
                                      measure-ops cm-ins nil)]
                            ;; diff-buf: nodes-len==1 ⇒ content-only ⇒ carry the source slots and
@@ -1287,7 +1368,8 @@
                            ;; split was absorbed ⇒ structural: mark rebalanced + stitch surviving siblings.
                              (when diff-buf?
                                (if (= nodes-len 1)
-                                 (do (write-field! nb :_bufEntries (buf-entries this)) ; carry running total (or -1) onto successor
+                                 (do (write-field! nb :_bufEntries (buf-entries this))
+                                     (write-field! nb :_stored (read-field this :_stored)) ; carry running total (or -1) onto successor
                                      (await (carry-and-deposit nb storage (read-field this :_slots) idx key key anchor0 opts)))
                                  (do (write-field! nb :_bufEntries -1) ; absorbed a child split: structural → must write
                                      (free-dropped-child this storage idx) ; diff-buf: free the split child's old blob
@@ -1334,14 +1416,14 @@
                                                    left-addrs
                                                    (try-compute-subtree-count-from-children left-children (arrays/alength left-children))
                                                    left-measure
-                                                   (.-settings this) nil 0 (read-field this :_projCmp) nil false)
+                                                   (.-settings this) nil 0 (read-field this :_projCmp) nil false nil)
                                  right-b (->Branch (.-level this)
                                                    (arrays/slice new-keys middle)
                                                    right-children
                                                    right-addrs
                                                    (try-compute-subtree-count-from-children right-children (arrays/alength right-children))
                                                    right-measure
-                                                   (.-settings this) nil 0 (read-field this :_projCmp) nil false)]
+                                                   (.-settings this) nil 0 (read-field this :_projCmp) nil false nil)]
                              (install-measures! left-b measure-ops (when cm-ins (arrays/slice cm-ins 0 middle)) left-measure)
                              (install-measures! right-b measure-ops (when cm-ins (arrays/slice cm-ins middle)) right-measure)
                            ;; diff-buf: a child split overflowed this branch → split: structural on both
@@ -1477,7 +1559,7 @@
                              ;; possible and exact.
                              new-measure (when (and measure-ops (some? (read-field this :_measure)))
                                            (node/try-compute-measure
-                                            (->Branch (.-level this) new-keys new-kids new-addrs new-sc nil (.-settings this) nil 0 (read-field this :_projCmp) nil false)
+                                            (->Branch (.-level this) new-keys new-kids new-addrs new-sc nil (.-settings this) nil 0 (read-field this :_projCmp) nil false nil)
                                             storage measure-ops {:sync? true}))
                              cm0    (when measure-ops (await (ensure-child-measures this storage measure-ops opts)))
                              ;; an untouched sibling keeps the entry it had
@@ -1488,7 +1570,7 @@
                                         k))
                              cm-c   (splice-measures measure-ops cm0 left-idx right-idx disjoined keep)
                              center (install-measures!
-                                     (->Branch (.-level this) new-keys new-kids new-addrs new-sc new-measure (.-settings this) nil 0 (read-field this :_projCmp) nil (boolean (read-field this :_cmLazy)))
+                                     (->Branch (.-level this) new-keys new-kids new-addrs new-sc new-measure (.-settings this) nil 0 (read-field this :_projCmp) nil (boolean (read-field this :_cmLazy)) nil)
                                      measure-ops cm-c new-measure)
                              ;; A join or a borrow combines the records of both nodes, and
                              ;; `merge` / `merge-split` have no storage to fill a missing one.
@@ -1504,7 +1586,8 @@
                          ;; structural ⇒ _bufEntries=-1 (must write) + stitch surviving siblings (rebuilt range nulled).
                          (when diff-buf?
                            (if content-only?
-                             (do (write-field! center :_bufEntries (buf-entries this)) ; carry running total (or -1) onto successor
+                             (do (write-field! center :_bufEntries (buf-entries this))
+                                 (write-field! center :_stored (read-field this :_stored)) ; carry running total (or -1) onto successor
                                  (await (carry-and-deposit center storage (read-field this :_slots) idx removed-element ABSENT anchor0 opts)))
                              (do (write-field! center :_bufEntries -1) ; child merged/borrowed: structural → must write
                                  ;; diff-buf: free this node's dropped (merged/borrowed) children — the
@@ -1673,7 +1756,7 @@
                              _             (arrays/aset new-children idx new-node)
                              new-branch    (->Branch (.-level this) new-keys new-children new-addrs
                                                      (read-field this :subtree-count) nil settings nil 0 pcmp
-                                                     nil (boolean (read-field this :_cmLazy)))
+                                                     nil (boolean (read-field this :_cmLazy)) nil)
                              new-measure   (when (and measure-ops (some? (read-field this :_measure)))
                                              (replace-measure new-branch storage measure-ops))
                              cm-r          (when measure-ops
@@ -1685,6 +1768,7 @@
                          (write-field! new-branch :_cmLazy (boolean (read-field this :_cmLazy)))
                          (when diff-buf?
                            (write-field! new-branch :_bufEntries (buf-entries this))
+                           (write-field! new-branch :_stored (read-field this :_stored))
                            (await (carry-and-deposit-replace new-branch storage (read-field this :_slots) idx removed-key new-key anchor0 opts)))
                          (arrays/array new-branch)))))))))
 
@@ -1715,92 +1799,111 @@
 ;; by the O(1) _bufEntries aggregate: a child's subtree size is (buf-entries child) and its
 ;; must-write status is the -1 poison that already climbed the deposit sum — see store/deposit-kv.)
 
-(defn- refresh-marker-slots!
-  "Mirrors JVM `Branch.refreshMarkerSlots`. A branch-MARKER slot (`:diff` nil, `:anchor`
-  non-nil) caches the child's whole-subtree buffered total as of DEPOSIT time, and carries no
-  diff of its own — the diff is derived from the LIVE child at store time by `assemble-nested`.
+(defn- diff-at "The difference a nested one holds for the child at `i`, or nil." [nested i]
+  (:diff (get nested i)))
 
-  `store` settles that child IN PLACE (`set! (read-field child :_bufEntries) embedded`, and its slots are
-  rewritten), and nodes are SHARED between versions, so every other version's parent slot keeps
-  both the pre-settle total AND the pre-settle `:anchor`. Nothing is overwritten — blobs are
-  immutable and a re-store gets a fresh address — but the slot's two halves now straddle the
-  settle: the derived diff moved forward while the anchor did not, and the flush already
-  `markFreed` that anchor.
+(defn- diff-since
+  "What `now` holds and `then` does not: (stack-diffs then result) is `now`. nil if there is
+  nothing. Keys that `restate` mentions are stated in any case, see `delta-since-stored`.
+  Elements are compared by identity: a version and the one it was made from share them, and one
+  that is only equal is stated again, which is harmless. Mirrors JVM diffSince."
+  [now then restate child-level cmp]
+  (cond
+    (nil? then) now
+    (and (identical? now then) (nil? restate)) nil
+    (== child-level 0)
+    (let [n (leaf-diff-as-map now cmp)
+          t (leaf-diff-as-map then cmp)
+          r (when (some? restate) (leaf-diff-as-map restate cmp))]
+      (assert (and (every? #(contains? n %) (keys t)) (every? #(contains? n %) (keys r)))
+              "diff-buf: a buffered change was forgotten")
+      (let [out (reduce (fn [out e]
+                          (let [o (find t (key e))]
+                            (if (and o
+                                     (or (identical? (val o) (val e)) (and (= ABSENT (val o)) (= ABSENT (val e))))
+                                     (not (and r (contains? r (key e)))))
+                              out
+                              (assoc out (key e) (val e)))))
+                        (sorted-map-by cmp) (seq n))]
+        (when (pos? (count out)) out)))
+    :else
+    (let [out (reduce (fn [out [i n]]
+                        (let [t (get then i)
+                              r (diff-at restate i)]
+                          (cond
+                            (and (identical? n t) (nil? r)) out
+                            (nil? t) (assoc out i n)
+                            :else
+                            (let [d (diff-since (:diff n) (:diff t) r (dec child-level) cmp)]
+                              (if (nil? d)
+                                out
+                                (assoc out i (assoc n :diff (if (== child-level 1) (leaf-diff->storage d) d))))))))
+                      {} now)]
+      (when (pos? (count out)) out))))
 
-  Correcting the NUMBER is the wrong fix and was measured wrong on the JVM: 25/35/37 content
-  mismatches per config at B in {1,4}. The inflated stale value is accidentally protective —
-  it forces `embedded + csz > budget`, so the child is FLUSHED; correcting it lets the child be
-  BUFFERED against the stale anchor and the restore loses everything the child flushed.
+(defn- passes-separator?
+  "Whether `diff`, the buffered changes of leaf `j`, removes an element beyond the largest it has
+  now. Such a leaf is written. So no stored node, and nothing buffered for it, mentions an element
+  outside of the range that a search takes to it, and `rewrite-path` finds all that mention one.
+  Mirrors JVM passesSeparator."
+  [^Branch node diff j]
+  (let [cmp (read-field node :_projCmp)
+        sep (arrays/aget (.-keys node) j)]
+    (if (sorted? diff)
+      (and (pos? (count diff)) (pos? (cmp (key (first (rseq diff))) sep)))
+      (boolean (some #(pos? (cmp % sep)) (:absent diff))))))
 
-  So detect the settle and poison the slot to -1 (must-write): Pass 1 then writes the child
-  wholesale and it gets a fresh, coherent anchor. On the JVM this changed write counts by zero
-  — the flush was already happening, for the wrong reason.
+(defn- to-restate
+  "What a branch child of `node` has to restate: `then`, the stored slot for it, and `above`."
+  [^Branch node then above]
+  (stack-diffs (:diff then) above (dec (.-level node)) (read-field node :_projCmp)))
 
-  Only detects staleness for a RESIDENT child; a child settled and then evicted is invisible
-  here. Instrumented on the JVM across the diff-buf namespaces: 0 non-resident markers out of
-  4382 examined, so that hole is real but unobserved."
-  [^Branch node]
-  (let [slots (read-field node :_slots)]
-    (when (some? slots)
-      (let [children (read-field node :children)
-            len      (arrays/alength (.-keys node))]
-        (when (some? children)
-          (loop [i 0, poisoned? false]
-            (if (>= i len)
-              (when poisoned? (write-field! node :_bufEntries -1))
-              (let [sl (aget slots i)]
-                (if (or (nil? sl) (some? (:diff sl)) (nil? (:anchor sl))
-                        (== -1 (:buf-entries sl)))
-                  (recur (inc i) poisoned?)                    ; not a live marker slot
-                  (let [c (aget children i)]
-                    (if-not (instance? Branch c)
-                      (recur (inc i) poisoned?)                ; absent or a leaf
-                      (do
-                        (refresh-marker-slots! c)              ; post-order
-                        (if (== (buf-entries c) (slot-be sl (dec (.-level node))))
-                          (recur (inc i) poisoned?)
-                          (do (aset slots i (assoc sl :buf-entries -1))
-                              (recur (inc i) true)))))))))))))))
-
-(defn- assemble-nested
-  "Assemble c's serializable nested diff {idx -> {:count :measure :diff :max-key}}, recursing
-  markers into the (resident) live subtree. Mirrors JVM assembleNested."
-  [storage ^Branch c {:keys [sync?] :or {sync? true} :as opts}]
-  (async+sync sync?
-              (async
-               (let [slots (read-field c :_slots)]
-                 (if (nil? slots)
-                   {}
-                   (let [len (arrays/alength (.-keys c))]
-                     (loop [j 0, m {}]
-                       (if (>= j len)
-                         m
-                         (let [sl (aget slots j)]
-                           (if (or (nil? sl) (nil? (:anchor sl)))
-                             ;; Skip an ANCHORLESS slot, mirroring JVM assembleNested. A null
-                             ;; anchor means the child has no durable base to diff against, so
-                             ;; store() writes it WHOLESALE and `deposit-kv` leaves its diff nil
-                             ;; for that reason — there is no buffered difference to assemble,
-                             ;; at any level.
-                             ;;
-                             ;; Without the skip a nil diff was read as "branch marker" and this
-                             ;; recursed: it awaited a restore the JVM never performs, and for a
-                             ;; LEAF child `(read-field c :_slots)` is undefined so the recursion returned
-                             ;; {} — emitting an entry anchored at `(aget base-addr j)`, an
-                             ;; address belonging to a DIFFERENT, older child. The JVM hit the
-                             ;; same shape as a ClassCastException out of a plain store
-                             ;; (`c.level=1 j=22 childClass=Leaf slotDiffNull=true
-                             ;; slotAnchor=false`), which is what put the guard there.
-                             (recur (inc j) m)
-                             (let [gc     (when (nil? (:diff sl)) (await (child c storage j opts)))
-                                   d      (if (some? (:diff sl))
-                                            (if (== (.-level c) 1) (leaf-diff->storage (:diff sl)) (:diff sl)) ; leaf child ⇒ storage form
-                                            (await (assemble-nested storage gc opts)))
-                                   entry  {:count   (:count sl)
+(defn- delta-since-stored
+  "The difference between `node` and the stored node at `anchor`, for the slot its parent keeps
+  for it: {idx -> {:count :measure :max-key :diff}} for the children that changed since then.
+  What the stored node holds in its own slots is not repeated. Every key in `restate`, which is
+  what the stored nodes above say about this one, is stated. nil if `node` was not made from
+  `anchor` by changes of content alone: then it has to be written. Mirrors JVM deltaSinceStored,
+  which says why."
+  [^Branch node anchor restate]
+  (let [[at stored] (read-field node :_stored)
+        slots (read-field node :_slots)
+        level (.-level node)
+        cmp   (read-field node :_projCmp)]
+    (cond
+      (or (== -1 (read-field node :_bufEntries)) (nil? at) (not= at anchor)) nil
+      (nil? slots) {}
+      :else
+      (let [len (arrays/alength (.-keys node))]
+        (loop [j 0, m {}]
+          (if (>= j len)
+            m
+            (let [sl    (aget slots j)
+                  then  (when stored (aget stored j))
+                  above (diff-at restate j)
+                  ;; an array of JavaScript has `undefined` where nothing was put
+                  same? (if (nil? sl) (nil? then) (identical? sl then))]
+              (if (and same? (nil? above))
+                (recur (inc j) m)
+                (let [now (when (and sl (some? (:anchor sl)) (not (== -1 (or (:buf-entries sl) 0)))
+                                     (or (nil? then) (= (:anchor then) (:anchor sl))))
+                            (if (and (> level 1) (nil? (when-some [as (read-field node :addresses)] (aget as j))))
+                              ;; changed since the last store
+                              (let [c (when-some [cs (read-field node :children)] (aget cs j))]
+                                (when (instance? Branch c)
+                                  (delta-since-stored c (:anchor sl) (to-restate node then above))))
+                              (:diff sl)))]
+                  (when-not (or (nil? now) (and (== level 1) (passes-separator? node now j)))
+                    (let [d (diff-since now (:diff then) above (dec level) cmp)]
+                      (recur (inc j)
+                             (if (or (nil? d) (zero? (count d)))
+                               m
+                               (assoc m j {:count   (:count sl)
                                            :measure (:measure sl)
-                                           :diff    d
-                                           :max-key (arrays/aget (.-keys c) j)}]
-                               (recur (inc j) (assoc m j entry)))))))))))))
+                                           :diff    (if (== level 1) (leaf-diff->storage d) d)
+                                           ;; child j's CURRENT separator, so that a node rebuilt
+                                           ;; from the stored one does not keep the one that has
+                                           :max-key (arrays/aget (.-keys node) j)}))))))))))))))
 
 (defn slots-for-storage
   "Serializable slots for THIS node (diffs already assembled during store); nil if none.
@@ -1822,20 +1925,6 @@
                                          :diff    (if leaf? (leaf-diff->storage (:diff sl)) (:diff sl))
                                          :max-key (arrays/aget (.-keys node) i)})))))))))
 
-(defn- copy-with [^Branch node children addresses slots]
-  (->Branch (.-level node) (.-keys node) children addresses
-            (read-field node :subtree-count) (read-field node :_measure) (.-settings node)
-            slots (read-field node :_bufEntries) (read-field node :_projCmp)
-            (read-field node :_childMeasures) (read-field node :_cmLazy)))
-
-(defn- own [arr] (when (some? arr) (arrays/aclone arr)))
-
-(defn unsettled-copy
-  "A copy of `node` with per-child arrays of its own, which `store` writes into. For a node that
-  versions stored before hold too."
-  [^Branch node]
-  (copy-with node (own (read-field node :children)) (own (read-field node :addresses)) (own (read-field node :_slots))))
-
 (defn to-store
   "The node to store where `node` is to be stored: itself, or a copy if it has been stored already.
   Mirrors JVM toStore, which says why."
@@ -1852,37 +1941,60 @@
   "`node` as a restore of its stored node with the buffered changes gives it: its addresses name
   stored nodes, and its slots hold what differs. For a child whose changes its parent buffers.
   Mirrors JVM bufferedForm, which says why."
-  [storage ^Branch node {:keys [sync?] :or {sync? true} :as opts}]
+  [^Branch node restate]
+  (let [len       (arrays/alength (.-keys node))
+        addresses (or (own (read-field node :addresses)) (arrays/make-array len))
+        children  (own (read-field node :children))
+        slots     (own (read-field node :_slots))
+        [_ stored] (read-field node :_stored)
+        changed   (filterv #(nil? (aget addresses %)) (range len))]
+    (if (empty? changed)
+      node
+      (do
+        (doseq [i changed]
+          (let [sl (when slots (aget slots i))
+                c  (aget children i)]
+            (when (nil? (:anchor sl))
+              ;; Its parent could not have buffered it: the change of this child is nowhere.
+              (throw (ex-info (str "diff-buf: a branch to be buffered in its parent has a changed child "
+                                   "without a buffered difference. The storage must reconstruct a node "
+                                   "with the :diff-buf-size of the set.")
+                              {:diff-buf-size (:diff-buf-size (.-settings node))})))
+            (aset addresses i (:anchor sl))
+            (when (instance? Branch c)
+              (let [r (to-restate node (when stored (aget stored i)) (diff-at restate i))
+                    b (buffered-form c r)
+                    d (delta-since-stored b (:anchor sl) r)]
+                (assert (some? d) "diff-buf: a branch is buffered in its parent although a child of it cannot be")
+                (aset children i b)
+                (aset slots i (-> sl (dissoc :buf-entries) (assoc :diff d)))))))
+        (let [copy (copy-with node children addresses slots)]
+          (write-field! copy :_bufEntries -2)
+          copy)))))
+
+(defn rewrite-path
+  "`node` with every node on the path to `key` marked to be written, and nothing buffered for one
+  of them. What is buffered for the others stays. Mirrors JVM rewritePath."
+  [^Branch node storage key cmp {:keys [sync?] :or {sync? true} :as opts}]
   (async+sync sync?
               (async
                (let [len (arrays/alength (.-keys node))
-                     addresses (or (own (read-field node :addresses)) (arrays/make-array len))
-                     children (own (read-field node :children))
-                     slots (own (read-field node :_slots))]
-                 (loop [i 0, changed? false]
-                   (if (< i len)
-                     (if (some? (aget addresses i))
-                       (recur (inc i) changed?)
-                       (let [sl (when slots (aget slots i))]
-                         (when (nil? (:anchor sl))
-                           ;; Its parent could not have buffered it: the change of this child is nowhere.
-                           (throw (ex-info (str "diff-buf: a branch to be buffered in its parent has a changed child "
-                                                "without a buffered difference. The storage must reconstruct a node "
-                                                "with the :diff-buf-size of the set.")
-                                           {:diff-buf-size (:diff-buf-size (.-settings node))})))
-                         (aset addresses i (:anchor sl))
-                         (when (instance? Branch (aget children i))
-                           (let [b (await (buffered-form storage (aget children i) opts))]
-                             (aset children i b)
-                             (when (nil? (:diff sl))
-                               (aset slots i (assoc sl
-                                                    :diff (await (assemble-nested storage b opts))
-                                                    :buf-entries (slot-be sl (dec (.-level node))))))))
-                         (recur (inc i) true)))
-                     (if changed? (copy-with node children addresses slots) node)))))))
+                     i   (min (util/binary-search-l cmp (.-keys node) (dec len) key) (dec len))
+                     c   (await (child node storage i opts))
+                     nc  (if (instance? Branch c)
+                           (await (rewrite-path c storage key cmp opts))
+                           (leaf/->Leaf (.-keys c) (.-settings c) (node/measure c)))
+                     nb  (unsettled-copy node)]
+                 (free-dropped-child node storage i)
+                 (aset (ensure-addresses nb) i nil)
+                 (aset (read-field nb :children) i nc)
+                 (when-some [slots (read-field nb :_slots)] (aset slots i nil))
+                 (write-field! nb :_bufEntries -1)
+                 (write-field! nb :_stored nil)
+                 nb))))
 
 (defn store
-  [^Branch this storage {:keys [sync? root-buffer] :or {sync? true} :as opts}]
+  [^Branch this storage {:keys [sync? root-buffer branch-buffer] :or {sync? true} :as opts}]
   (ensure-addresses this)
   (async+sync sync?
               (async
@@ -1906,11 +2018,10 @@
                  ;; share of the budget is written proportionally often and can't jam the buffer.
                  ;; Only dirty (resident) children are flushed (no read); clean passthrough consumes
                  ;; budget but is left untouched. Mirrors JVM Branch.store (see doc/diff-buffering.md).
-                 (let [_      (refresh-marker-slots! this)   ; see the fn: detect a settled child
-                       addrs  (read-field this :addresses)
+                 (let [addrs  (read-field this :addresses)
                        slots  (read-field this :_slots)
                        budget (or root-buffer (:diff-buf-size (.-settings this)) 0)
-                       opts   (cond-> opts root-buffer (assoc :root-buffer 0))   ; for the branches below
+                       opts   (cond-> opts root-buffer (assoc :root-buffer (or branch-buffer 0)))   ; for the branches below
                        len    (arrays/alength (.-keys this))
                        level  (.-level this)
                        ;; Pass 1: account clean passthrough; classify dirty children. Both are O(1)
@@ -1930,7 +2041,9 @@
                                    (recur (inc i) pass buf (conj wl i))
                                    (== (:buf-entries sl) -1)                   ; subtree rebalanced (poison) ⇒ must write
                                    (recur (inc i) pass buf (conj wl i))
-                                   :else                                       ; content-only ⇒ bufferable, size O(1)
+                                   (and (== level 1) (passes-separator? this (:diff sl) i))
+                                   (recur (inc i) pass buf (conj wl i))
+                                   :else                                       ; content-only ⇒ bufferable
                                    ;; RESOLVE with slot-be, don't read `:buf-entries` raw — the
                                    ;; passthrough arm above already calls it for exactly this
                                    ;; quantity. A slot reconstructed from storage carries no
@@ -1941,8 +2054,11 @@
                                    ;; total never advances, and nil is then written back into the
                                    ;; slot as its settled size. The JVM closed this in 31e41a6; the
                                    ;; two arms must not disagree about how to read the same field.
-                                   (let [nested (if (some? (:diff sl)) (:diff sl) (await (assemble-nested storage child opts)))]
-                                     (recur (inc i) pass (conj buf {:i i :sz (slot-be sl (dec level)) :nested nested}) wl))))))))
+                                   (let [nested (if (== level 1) (:diff sl) (delta-since-stored child (:anchor sl) nil))]
+                                     (if (nil? nested)
+                                       (recur (inc i) pass buf (conj wl i))
+                                       (let [sz (if (== level 1) (slot-be sl 0) (diff-size nested (dec level)))]
+                                         (recur (inc i) pass (conj buf {:i i :sz sz :nested nested}) wl))))))))))
                        ;; Pass 2: buffer SMALLEST-first while running total ≤ budget; flush the rest.
                        [embedded flushed]
                        (reduce (fn [[emb wl] {:keys [i sz nested]}]
@@ -1954,13 +2070,10 @@
                                    [emb (conj wl i)]))
                                [(:pass classified) (:wl classified)]
                                (sort-by :sz (:buf classified)))
-                       _ (loop [is (seq (remove (set flushed) (map :i (:buf classified))))]
-                           (when is
-                             (let [i  (first is)
-                                   cs (read-field this :children)]
-                               (when (instance? Branch (aget cs i))
-                                 (aset cs i (await (buffered-form storage (aget cs i) opts))))
-                               (recur (next is)))))
+                       _ (doseq [i (remove (set flushed) (map :i (:buf classified)))]
+                           (let [cs (read-field this :children)]
+                             (when (instance? Branch (aget cs i))
+                               (aset cs i (buffered-form (aget cs i) nil)))))
                        ;; D3: the merge/borrow arms (`concat-slots`, `merge`, `merge-split`)
                        ;; concatenate two nodes' slot arrays without re-checking the budget, so the
                        ;; passthrough total alone can start above B — and Pass 2, which only ever
@@ -2019,6 +2132,7 @@
                      ;; So the settled total is `embedded`, not 0 (also clears any -1 poison — the new
                      ;; structure is now materialized on disk). A later commit deltas from here.
                      (write-field! this :_bufEntries embedded)
+                     (write-field! this :_stored [a (own slots)])
                      a))))))
 
 (defn walk-addresses
@@ -2045,7 +2159,7 @@
   (->Branch level keys nil addresses (or subtree-count -1) measure settings nil -2 nil
             (when (and (some? child-measures) (== (count child-measures) (arrays/alength keys)))
               (to-array child-measures))
-            false))
+            false nil))
 
 (defn promote-root
   "Build the parent of a count-based root split. root-total is the fallback
@@ -2060,7 +2174,7 @@
                     (measure/identity-measure ops) measures))]
     (with-child-measures!
       (->Branch (inc (node/level (arrays/aget roots 0)))
-                (arrays/amap node/max-key roots) roots nil total m settings nil 0 cmp nil false))))
+                (arrays/amap node/max-key roots) roots nil total m settings nil 0 cmp nil false nil))))
 
 (defn weighted-entry
   "Look up a weighted rank from a materialized root. A stored child-measure

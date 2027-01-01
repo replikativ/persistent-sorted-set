@@ -106,10 +106,22 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
   //   LAZY   : restored from storage, not yet derived — bufEntries() resolves it from slots
   //            (IO-free, the diffs are already in memory). Mirrors _subtreeCount's -1/lazy.
   // Settled to the embedded total at store (the node then equals its durable object).
+  //
+  // `stored` and `storedAt` describe the stored node this one was made from: the slots its blob
+  // holds (may be null) and its address (null: there is none, or it is not known). A parent
+  // buffers a branch child as the difference to exactly that node, `deltaSinceStored`: what
+  // the blob holds itself is not repeated. Both travel with every content-only successor and
+  // are gone after a structural change, which has to write the node anyway.
   static final class BufState {
     final Object[] slots;   // may be null (no slots)
     final long entries;     // settled total, or BUF_WRITE / BUF_LAZY sentinel
-    BufState(Object[] slots, long entries) { this.slots = slots; this.entries = entries; }
+    final Object[] stored;
+    final Object storedAt;
+    BufState(Object[] slots, long entries) { this(slots, entries, null, null); }
+    BufState(Object[] slots, long entries, Object[] stored, Object storedAt) {
+      this.slots = slots; this.entries = entries; this.stored = stored; this.storedAt = storedAt;
+    }
+    BufState with(Object[] slots, long entries) { return new BufState(slots, entries, stored, storedAt); }
   }
 
   public static final long BUF_WRITE = -1;   // must write (rebalanced subtree)
@@ -561,7 +573,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     // because `base` is the object the IStorage returned and a caching storage shares it by
     // address across sets. Overwriting it there is what let one set's comparator decide
     // another set's leaf order — see withProjCmp for the measurement.
-    if (base instanceof Branch) base = ((Branch) base).stampOrCopy(_projCmp);
+    if (base instanceof Branch) base = ((Branch) base).stampOrCopy(_projCmp).storedAs(s.addresses[idx]);
     // slots from the SAME snapshot as the address we restored from — the pair can't mix
     // a pre-settle address with post-settle slots (or vice versa).
     Object[] slots = (s.buf != null) ? s.buf.slots : null;
@@ -587,7 +599,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     // always null and this is the same `child = base` it always was.
     if (sl != null && sl.diff != null) {
       child = (base instanceof Leaf) ? (ANode) projectLeaf((Leaf) base, sl.diff, _projCmp)
-                                     : (ANode) projectBranch((Branch) base, sl);
+                                     : (ANode) projectBranch((Branch) base, sl, s.addresses[idx]);
     } else {
       child = base;
     }
@@ -692,6 +704,11 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     // right — they come from the blob the storage itself wrote — and a library
     // that silently returns the wrong set is worse than one that says which
     // half of the contract was broken.
+    checkBuffers(slots);
+    installBuf(new BufState(slots, entries));
+  }
+
+  private void checkBuffers(Object[] slots) {
     if (slots != null && _settings.diffBufSize() <= 0) {
       throw new IllegalStateException(
           "diff-buf: a node reconstructed with diffBufSize=" + _settings.diffBufSize()
@@ -699,8 +716,44 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
           + "and must reconstruct it with the same budget — see IStorage.restore and "
           + "Settings.diffBufSize().");
     }
+  }
+
+  /**
+   * A write that does not buffer would drop what this node holds. A set without a budget takes on
+   * that of its root, except with a leafProcessor, and then only the root is looked at when the
+   * tree is opened.
+   */
+  private void checkKeepsBuffers(Settings settings) {
+    if (settings.diffBufSize() <= 0 && bufEntries() > 0)
+      throw new IllegalStateException(
+          "diff-buf: this node holds buffered elements, and a write with diffBufSize 0 would drop "
+          + "them. A tree with buffered elements cannot be changed with a leafProcessor.");
+  }
+
+  private void installBuf(BufState buf) {
     NodeState<Address> s = _state;
-    _state = new NodeState<>(s.addresses, s.children, new BufState(slots, entries));
+    _state = new NodeState<>(s.addresses, s.children, buf);
+  }
+
+  /**
+   * This node, knowing that it is what `address` holds. The node a storage returns is shared,
+   * and it may be one that was stored twice; then the answer is a copy.
+   */
+  Branch<Key, Address> storedAs(Object address) {
+    if (_settings.diffBufSize() <= 0) return this;
+    for (;;) {
+      final NodeState<Address> s = _state;
+      final BufState b = (s.buf != null) ? s.buf : new BufState(null, 0);
+      if (b.storedAt != null && Util.equiv(b.storedAt, address)) return this;
+      final NodeState<Address> n =
+          new NodeState<>(s.addresses, s.children, new BufState(b.slots, b.entries, b.slots, address));
+      if (b.storedAt != null) {
+        final Branch<Key, Address> copy = withSalt(_salt);
+        copy._state = n;
+        return copy;
+      }
+      if (STATE_UPDATER.compareAndSet(this, s, n)) return this;
+    }
   }
 
   // diff-buf: this node's buffered-diff size in entries (see BufState.entries). Resolves a
@@ -723,7 +776,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
       // is strictly newer and its per-slot arithmetic never depended on the node-level
       // LAZY. On CAS failure re-read: the winner's value is typically already settled
       // (non-LAZY) and we just return it.
-      if (STATE_UPDATER.compareAndSet(this, s, new NodeState<>(s.addresses, s.children, new BufState(b.slots, v)))) return v;
+      if (STATE_UPDATER.compareAndSet(this, s, new NodeState<>(s.addresses, s.children, b.with(b.slots, v)))) return v;
     }
   }
 
@@ -777,73 +830,6 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     return true;
   }
 
-  // A branch-marker slot caches the child's whole-subtree buffered total as of DEPOSIT time.
-  // store() settles that child IN PLACE, so every OTHER version whose parent slot points at the
-  // same child object keeps the pre-settle total. Detect it post-order and poison the slot so
-  // Pass 1 writes the child wholesale.
-  //
-  // WHAT THIS DOES AND DOES NOT PROTECT — measured, so it is not re-litigated:
-  //
-  //   * It does NOT protect CONTENT. Of ~1175 stale slots observed with this repair DISABLED,
-  //     not one was ever actually buffered: the per-node budget test in Pass 2 flushed every
-  //     one. 0 content mismatches over 13164 trials (bf 4-16, B 1-256, four sharing orders
-  //     including forks and descendant-first). The budget test is what stands between a stale
-  //     slot and a wrong blob, not this walk.
-  //   * It does NOT protect the ANCHOR. The same settle calls markFreed on the anchor that the
-  //     other version's slot still names; with this repair ON or OFF the resulting dangling
-  //     anchors are byte-identical (25 read failures / 768 trials against a storage that
-  //     reclaims). See .internal/NEXT_SESSION.md — that is a separate, open defect, and it also
-  //     originates from LEAF-diff slots, which this walk never inspects.
-  //   * It DOES keep the delta-maintained bufEntries consistent with a fresh subtree walk, i.e.
-  //     it is what makes the -ea oracle assertBufEntries hold. Dropping the recursion below
-  //     costs 9 oracle failures / 1080 trials; dropping the repair entirely costs 21. Every one
-  //     is the oracle, never a content mismatch.
-  //
-  // WHY A STALE VALUE IS ALWAYS SAFE-HIGH (never stale-LOW, which WOULD be a correctness bug,
-  // since an under-count would let a blob exceed the budget B):
-  //
-  //   A published node's `entries` never increases. The only in-place writers are installSlots
-  //   (pre-publish, or on a node owned by the current transient), the BUF_LAZY->sum CAS
-  //   (resolution, not a change), this method (-> BUF_WRITE), and the settle. At a settle,
-  //   entries - embedded = the sum of csz[i] over bufferable children that were FLUSHED, and a
-  //   child is flushed with slotBE > 0 only when embedded + csz[i] > B (Pass 2 non-fit) or
-  //   embedded > B (the D3 overflow arm). So `entries` strictly decreases only if the
-  //   pre-settle value already exceeded B — which is exactly the value the other version's slot
-  //   cached. Hence stale implies over budget implies flushed. Measured: 0 stale-LOW and 0
-  //   over-budget blobs across 8100 trials with this repair disabled.
-  //
-  // Kept because the cost is inside the noise floor (-2.1% to +2.4% on a store-heavy workload,
-  // against a +-5-10% run-to-run spread), so there is nothing to buy by removing it. An earlier
-  // measurement of +4-12% was an artifact: that build incremented an AtomicLong per slot
-  // scanned, and the comparison arm skipped the counters along with the walk.
-  private void refreshMarkerSlots(IStorage storage) {
-    for (;;) {
-      NodeState<Address> s = _state;
-      BufState b = s.buf;
-      Object[] slots = (b != null) ? b.slots : null;
-      if (slots == null || s.children == null) return;
-      Object[] ns = null;
-      boolean poisoned = false;
-      for (int i = 0; i < _len; i++) {
-        Slot sl = (Slot) slots[i];
-        if (sl == null || sl.diff != null || sl.anchor == null) continue;   // marker slots only
-        if (sl.bufEntries == BUF_WRITE) continue;                            // already poisoned
-        Object ref = s.children[i];
-        if (ref == null) continue;                                           // not resident
-        ANode c = (ANode) _settings.readReference(ref);
-        if (!(c instanceof Branch)) continue;
-        ((Branch) c).refreshMarkerSlots(storage);                            // post-order
-        if (((Branch) c).bufEntries() == slotBE(sl)) continue;
-        if (ns == null) ns = Arrays.copyOf(slots, slots.length);
-        poisoned = true;
-        ns[i] = new Slot(sl.diff, sl.count, sl.measure, sl.anchor, BUF_WRITE);
-      }
-      if (ns == null) return;
-      long entries = poisoned ? BUF_WRITE : bufEntriesOf(b);
-      if (STATE_UPDATER.compareAndSet(this, s, new NodeState<>(s.addresses, s.children, new BufState(ns, entries)))) return;
-    }
-  }
-
   private long bufEntriesSlow(IStorage storage) {
     Object[] slots = slots();                                   // one snapshot
     if (slots == null) return 0;
@@ -854,8 +840,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
       if (sl.anchor == null) continue;                        // anchorless child ⇒ written wholesale at
                                                               // store ⇒ embeds nothing here (deposit set newBE=0)
       if (sl.diff == null) {                                   // live branch marker → recurse resident child
-        ANode gc = child(storage, j);
-        total += (gc instanceof Branch) ? ((Branch) gc).bufEntriesSlow(storage) : 0;
+        // a live branch child: its size is known when `store` assembles it
       } else {
         total += diffSize(sl.diff, _level - 1);                // leaf-diff or restored-nested
       }
@@ -1370,6 +1355,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
 
   @Override
   public ANode[] add(IStorage storage, Key key, Comparator<Key> cmp, Settings settings) {
+    checkKeepsBuffers(settings);
     int idx = search(key, cmp);
     if (idx >= 0) { // already in set
       return PersistentSortedSet.UNCHANGED;
@@ -1712,6 +1698,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
 
   @Override
   public ANode[] remove(IStorage storage, Key key, ANode _left, ANode _right, Comparator<Key> cmp, Settings settings) {
+    checkKeepsBuffers(settings);
     Branch left = (Branch) _left;
     Branch right = (Branch) _right;
 
@@ -2641,6 +2628,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
 
   @Override
   public ANode[] replace(IStorage storage, Key oldKey, Key newKey, Comparator<Key> cmp, Settings settings) {
+    checkKeepsBuffers(settings);
     assert 0 == cmp.compare(oldKey, newKey) : "oldKey and newKey must compare as equal (cmp.compare must return 0)";
 
     // Find which child contains the key
@@ -2969,7 +2957,10 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     } else {
       // branch child: anchor marker; its nested diff is derived from the live subtree at store
       diff = null;
-      newBE = ((Branch) child).bufEntries();   // child's whole-subtree total (BUF_WRITE if it rebalanced)
+      // The child may have to be written (it rebalanced); what it costs here otherwise is only
+      // known when `store` works out its difference to the stored node.
+      final BufState cb = ((Branch) child)._state.buf;
+      newBE = (cb != null && cb.entries == BUF_WRITE) ? BUF_WRITE : 0;
     }
     // diff-buf: maintain this node's running buffered-entry total by delta (mirrors _subtreeCount).
     // A BUF_WRITE child poisons us → the must-write signal climbs to the nearest written ancestor
@@ -2981,7 +2972,8 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     // The child's measure as it is NOW, worked out if the child has none cached: this is
     // what a restore rebuilds the child's place in the parent's record from.
     slots[i] = new Slot(diff, childCount(storage, i), measureOf(child, storage), anchor, newBE);
-    installSlots(slots, entries);               // single publish: slots + total together
+    checkBuffers(slots);
+    installBuf((b != null) ? b.with(slots, entries) : new BufState(slots, entries)); // single publish: slots + total together
   }
 
   // diff-buf: a child's slot travels with its address. These mirror the per-element /
@@ -3035,7 +3027,8 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
   // indices are aligned with the source; the array is copied, never shared.)
   private void carryBuf(BufState src) {
     Object[] slots = (src != null && src.slots != null) ? Arrays.copyOf(src.slots, _keys.length) : null;
-    installSlots(slots, bufEntriesOf(src)); // carry the source's running total (or BUF_WRITE)
+    checkBuffers(slots);
+    installBuf((src != null) ? src.with(slots, bufEntriesOf(src)) : new BufState(slots, 0)); // the running total too (or BUF_WRITE)
   }
 
   private void carryAndDeposit(IStorage storage, BufState src, int i, Object mapKey, Object val, Object anchor0) {
@@ -3107,46 +3100,193 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
   // (slotBE) and its must-write status is the BUF_WRITE poison that already climbed the deposit
   // sum — see store() Pass 1 and depositKV. No store-time subtree walk.)
 
-  // Assemble c's serializable nested diff {Long idx -> {:count :measure :diff}}, recursing
-  // markers into the (resident) live subtree. Called once when c is first buffered, so the
-  // result can be written back into the parent's slot (survives eviction / passthrough).
-  private Object assembleNested(IStorage storage, Branch c) {
-    IPersistentMap m = PersistentHashMap.EMPTY;
-    Object[] cSlots = c.slots();                                // one snapshot per node
-    if (cSlots != null) {
-      for (int j = 0; j < c._len; j++) {
-        Slot sl = (Slot) cSlots[j];
-        if (sl == null) continue;
-        // A null `anchor` means this child has NO durable base to diff against, so store()
-        // Pass 1 writes it WHOLESALE and `depositKV` leaves its diff null for exactly that
-        // reason. There is no buffered difference to assemble, at any level.
-        //
-        // `Slot`'s javadoc says a null diff marks "a BRANCH anchor marker", and the
-        // recursion below read it that way — casting the child to a Branch. But the
-        // anchor-null case produces a null diff on a LEAF child too, and then the cast is
-        // a ClassCastException out of a plain store. Measured: `c.level=1 j=22
-        // childClass=Leaf slotDiffNull=true slotAnchor=false`.
-        if (sl.anchor == null) continue;
-        Object d;
-        if (sl.diff != null) {
-          d = (c._level == 1) ? leafDiffForStorage(sl.diff) : sl.diff;  // leaf child ⇒ comparator-agnostic storage form
-        } else {
-          // Null diff WITH an anchor: the branch-anchor marker proper. A leaf child cannot
-          // be one — say so here rather than let the cast below report it three frames on.
-          assert c._level > 1
-              : "diff-buf: level-1 slot has a null diff but a non-null anchor — a leaf child "
-              + "cannot be a branch-anchor marker (slot " + j + " of a level-" + c._level + " branch)";
-          d = assembleNested(storage, (Branch) c.child(storage, j));
-        }
-        // c._keys[j] = grandchild j's CURRENT (post-diff) separator; carry it so a reconstructed
-        // (buffered) c restores its separators instead of keeping the anchor's stale ones.
-        IPersistentMap entry = (IPersistentMap) PersistentHashMap.EMPTY
-            .assoc(KW_COUNT, sl.count).assoc(KW_MEASURE, sl.measure).assoc(KW_DIFF, d)
-            .assoc(KW_MAXKEY, c._keys[j]);
-        m = (IPersistentMap) m.assoc((long) j, entry);
+  private static final Object NOTHING = PersistentHashMap.EMPTY;
+
+  /** A leaf's buffered changes as a map under `cmp`, whichever form they have. */
+  private static PersistentTreeMap leafDiffAsMap(Object diff, Comparator cmp) {
+    if (diff instanceof PersistentTreeMap) return (PersistentTreeMap) diff;
+    return applyLeafDiff(Slot.emptyDiff(cmp), diff);
+  }
+
+  private static PersistentTreeMap applyLeafDiff(PersistentTreeMap m, Object diff) {
+    if (diff instanceof PersistentTreeMap) {
+      for (ISeq s = RT.seq(diff); s != null; s = s.next()) {
+        final IMapEntry e = (IMapEntry) s.first();
+        m = (PersistentTreeMap) m.assoc(e.key(), e.val());
       }
+    } else if (diff != null) {
+      final IPersistentMap d = (IPersistentMap) diff;
+      for (ISeq s = RT.seq(d.valAt(KW_ABSENT));  s != null; s = s.next()) m = (PersistentTreeMap) m.assoc(s.first(), Slot.ABSENT);
+      for (ISeq s = RT.seq(d.valAt(KW_PRESENT)); s != null; s = s.next()) m = (PersistentTreeMap) m.assoc(s.first(), s.first());
     }
     return m;
+  }
+
+  /**
+   * `over` on top of `under`, two differences of a child at `childLevel` of which `over` is the
+   * later one. A later change of a key replaces the earlier one.
+   */
+  private static Object stackDiffs(Object under, Object over, int childLevel, Comparator cmp) {
+    if (under == null) return over;
+    if (over == null) return under;
+    if (childLevel == 0) return applyLeafDiff(leafDiffAsMap(under, cmp), over);
+    IPersistentMap out = (IPersistentMap) under;
+    for (ISeq s = RT.seq(over); s != null; s = s.next()) {
+      final IMapEntry e = (IMapEntry) s.first();
+      final Long i = ((Number) e.key()).longValue();
+      final IPersistentMap o = (IPersistentMap) e.val();
+      final IPersistentMap u = (IPersistentMap) out.valAt(i);
+      if (u == null) { out = out.assoc(i, o); continue; }
+      final Object d = stackDiffs(u.valAt(KW_DIFF), o.valAt(KW_DIFF), childLevel - 1, cmp);
+      // Inside a nested difference a leaf's changes always have the form they are stored in.
+      out = out.assoc(i, o.assoc(KW_DIFF, (childLevel == 1) ? leafDiffForStorage(d) : d));
+    }
+    return out;
+  }
+
+  /**
+   * What `now` holds and `then` does not: `stackDiffs(then, result)` is `now`. `NOTHING` if there
+   * is nothing. Keys that `restate` mentions are stated in any case, see `deltaSinceStored`.
+   * Elements are compared by identity: a version and the one it was made from share them, and
+   * one that is only equal is stated again, which is harmless.
+   */
+  private static Object diffSince(Object now, Object then, Object restate, int childLevel, Comparator cmp) {
+    if (then == null) return now;
+    if (now == then && restate == null) return NOTHING;
+    if (childLevel == 0) {
+      final PersistentTreeMap n = leafDiffAsMap(now, cmp), t = leafDiffAsMap(then, cmp);
+      final PersistentTreeMap r = (restate != null) ? leafDiffAsMap(restate, cmp) : null;
+      assert containsKeys(n, t) && (r == null || containsKeys(n, r)) : "diff-buf: a buffered change was forgotten";
+      PersistentTreeMap out = Slot.emptyDiff(cmp);
+      for (ISeq s = RT.seq(n); s != null; s = s.next()) {
+        final IMapEntry e = (IMapEntry) s.first();
+        final IMapEntry o = t.entryAt(e.key());
+        if (o != null && (o.val() == e.val() || (Slot.ABSENT.equals(o.val()) && Slot.ABSENT.equals(e.val())))
+            && (r == null || !r.containsKey(e.key()))) continue;
+        out = (PersistentTreeMap) out.assoc(e.key(), e.val());
+      }
+      return (out.count() == 0) ? NOTHING : out;
+    }
+    IPersistentMap out = PersistentHashMap.EMPTY;
+    for (ISeq s = RT.seq(now); s != null; s = s.next()) {
+      final IMapEntry e = (IMapEntry) s.first();
+      final IPersistentMap n = (IPersistentMap) e.val();
+      final IPersistentMap t = (IPersistentMap) ((IPersistentMap) then).valAt(e.key());
+      final Object r = diffAt(restate, e.key());
+      if (n == t && r == null) continue;
+      if (t == null) { out = out.assoc(e.key(), n); continue; }
+      final Object d = diffSince(n.valAt(KW_DIFF), t.valAt(KW_DIFF), r, childLevel - 1, cmp);
+      if (d != NOTHING) out = out.assoc(e.key(), n.assoc(KW_DIFF, (childLevel == 1) ? leafDiffForStorage(d) : d));
+    }
+    return (out.count() == 0) ? NOTHING : out;
+  }
+
+  /** The difference a nested one holds for the child at `i`, or null. */
+  private static Object diffAt(Object nested, Object i) {
+    final IPersistentMap e = (nested != null) ? (IPersistentMap) ((IPersistentMap) nested).valAt(i) : null;
+    return (e != null) ? e.valAt(KW_DIFF) : null;
+  }
+
+  private static boolean containsKeys(PersistentTreeMap m, PersistentTreeMap keys) {
+    for (ISeq s = RT.seq(keys); s != null; s = s.next())
+      if (!m.containsKey(((IMapEntry) s.first()).key())) return false;
+    return true;
+  }
+
+  /**
+   * The difference between this node and the stored node at `anchor`, for the slot its parent
+   * keeps for it: {Long idx -> {:count :measure :max-key :diff}} for the children that changed
+   * since then. What the stored node holds in its own slots is not repeated.
+   *
+   * `restate` holds what the stored nodes above say about this one, where those stay as they
+   * are. A change can take a key back to what the stored node has: it holds the removal of x, a
+   * node above it that x came back, and now x is removed again. Against the stored node alone
+   * that is no difference, and the older word of the node above would stand. So every key in
+   * `restate` is stated.
+   *
+   * null if this node is not one that was made from `anchor` by changes of content alone. It
+   * then has to be written. That is the safe answer for everything unexpected, above all for a
+   * node another version has stored in the meantime: storing settles a node in place, so its
+   * slots would describe the difference to another stored node than the parent names.
+   */
+  private Object deltaSinceStored(Object anchor, Object restate) {
+    final NodeState<Address> s = _state;                        // one snapshot
+    final BufState b = s.buf;
+    if (b == null || b.entries == BUF_WRITE || b.storedAt == null || !Util.equiv(b.storedAt, anchor)) return null;
+    IPersistentMap m = PersistentHashMap.EMPTY;
+    if (b.slots == null) return m;
+    for (int j = 0; j < _len; j++) {
+      final Slot sl = (Slot) b.slots[j];
+      final Slot then = (b.stored != null) ? (Slot) b.stored[j] : null;
+      final Object above = diffAt(restate, (long) j);
+      if (sl == then && above == null) continue;
+      if (sl == null || sl.anchor == null || sl.bufEntries == BUF_WRITE) return null;
+      if (then != null && !Util.equiv(then.anchor, sl.anchor)) return null;
+      Object now = sl.diff;
+      if (_level > 1 && addrAt(s, j) == null) {                 // changed since the last store
+        final ANode c = (s.children != null) ? (ANode) _settings.readReference(s.children[j]) : null;
+        now = (c instanceof Branch)
+            ? ((Branch) c).deltaSinceStored(sl.anchor, toRestate(then, above)) : null;
+      }
+      if (now == null || (_level == 1 && passesSeparator(now, j))) return null;
+      final Object d = diffSince(now, (then != null) ? then.diff : null, above, _level - 1, _projCmp);
+      if (d == NOTHING || (d instanceof IPersistentMap && ((IPersistentMap) d).count() == 0)) continue;
+      // _keys[j] is child j's CURRENT separator; carry it, so that a node rebuilt from the
+      // stored one does not keep the separator that one has.
+      final IPersistentMap entry = (IPersistentMap) PersistentHashMap.EMPTY
+          .assoc(KW_COUNT, sl.count).assoc(KW_MEASURE, sl.measure)
+          .assoc(KW_DIFF, (_level == 1) ? leafDiffForStorage(d) : d)
+          .assoc(KW_MAXKEY, _keys[j]);
+      m = (IPersistentMap) m.assoc((long) j, entry);
+    }
+    return m;
+  }
+
+  /**
+   * Whether `diff`, the buffered changes of leaf `j`, removes an element beyond the largest it
+   * has now. Such a leaf is written. So no stored node, and nothing buffered for it, mentions
+   * an element outside of the range that a search takes to it, and `rewritePath` finds all
+   * that mention one. It is one removal in as many as a leaf has elements.
+   */
+  private boolean passesSeparator(Object diff, int j) {
+    if (diff instanceof PersistentTreeMap) {
+      final PersistentTreeMap m = (PersistentTreeMap) diff;
+      return m.count() > 0 && _projCmp.compare(m.maxKey(), _keys[j]) > 0;
+    }
+    if (diff instanceof IPersistentMap)
+      for (ISeq s = RT.seq(((IPersistentMap) diff).valAt(KW_ABSENT)); s != null; s = s.next())
+        if (_projCmp.compare(s.first(), _keys[j]) > 0) return true;
+    return false;
+  }
+
+  /**
+   * This branch with every node on the path to `key` marked to be written, and nothing
+   * buffered for one of them. What is buffered for the others stays.
+   */
+  Branch<Key, Address> rewritePath(IStorage storage, Key key, Comparator<Key> cmp) {
+    final int i = Math.min(searchFirst(key, cmp), _len - 1);
+    final ANode c = child(storage, i);
+    final ANode nc = (c instanceof Branch) ? ((Branch) c).rewritePath(storage, key, cmp) : c.withSalt(null);
+    final NodeState<Address> s = _state;                          // one snapshot, after `child` read
+    freeDroppedChild(storage, s, i);
+    final Address[] addresses = (s.addresses != null) ? Arrays.copyOf(s.addresses, s.addresses.length)
+                                                      : (Address[]) new Object[_keys.length];
+    final Object[] children = Arrays.copyOf(s.children, s.children.length);
+    addresses[i] = null;
+    children[i] = nc;
+    Object[] slots = null;
+    if (s.buf != null && s.buf.slots != null) {
+      slots = Arrays.copyOf(s.buf.slots, s.buf.slots.length);
+      slots[i] = null;
+    }
+    final Branch<Key, Address> copy = withSalt(null);
+    copy._state = new NodeState<>(addresses, children, new BufState(slots, BUF_WRITE));
+    return copy;
+  }
+
+  /** What a branch child at level - 1 has to restate: `then`, this node's stored slot for it, and `above`. */
+  private Object toRestate(Slot then, Object above) {
+    return stackDiffs((then != null) ? then.diff : null, above, _level - 1, _projCmp);
   }
 
   // Serializable slots for THIS node (diffs already assembled during store); null if none.
@@ -3171,36 +3311,40 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
 
   // ---- diff-buf restore-side projection ----
 
-  // Apply a leaf-diff to a durable leaf in ONE pass (no split/merge): merge the durable
-  // keys with the diff (Present upserts the element, Absent removes) under the set's
-  // comparator, emitting the result elements in key order. The net diff keeps the leaf
-  // within [min, BF] (else the writer would have rebalanced and written it), so this is IO-free.
+  // Apply a leaf-diff to a durable leaf (no split/merge): the durable keys with the diff on top
+  // (Present takes the place of an element that compares as equal or is put in, Absent removes)
+  // under the set's comparator, in key order. The net diff keeps the leaf within [min, BF] (else
+  // the writer would have rebalanced and written it), so this is IO-free.
+  //
+  // With buffers in every branch nearly every leaf has a few changes, so this is on the path of
+  // every cold read: it searches each change in the leaf and copies the runs between them.
   private Leaf<Key, Address> projectLeaf(Leaf<Key, Address> base, Object diff, Comparator cmp) {
     assert cmp != null : "diff-buf: leaf-parent has no _projCmp — the set's comparator wasn't propagated to this branch (see PersistentSortedSet.root / Branch.child)";
-    PersistentTreeMap m = (PersistentTreeMap) PersistentTreeMap.create(cmp, (ISeq) null);
-    for (int i = 0; i < base._len; ++i) m = (PersistentTreeMap) m.assoc(base._keys[i], base._keys[i]);
-    if (diff instanceof PersistentTreeMap) {                     // live form {element -> element|ABSENT}
-      for (ISeq s = RT.seq(diff); s != null; s = s.next()) {
-        IMapEntry e = (IMapEntry) s.first();
-        if (Slot.ABSENT.equals(e.val())) m = (PersistentTreeMap) m.without(e.key());
-        else                             m = (PersistentTreeMap) m.assoc(e.val(), e.val()); // upsert: value carries current element
+    final PersistentTreeMap changes = leafDiffAsMap(diff, cmp);  // few, in the order of the leaf
+    final Object[] keys = new Object[base._len + changes.count()];
+    final Object[] old = base._keys;
+    int from = 0, n = 0;                                         // next element of the leaf, of the result
+    for (ISeq s = RT.seq(changes); s != null; s = s.next()) {
+      final IMapEntry e = (IMapEntry) s.first();
+      int lo = from, hi = base._len;
+      while (lo < hi) {
+        final int mid = (lo + hi) >>> 1;
+        if (cmp.compare(old[mid], e.key()) < 0) lo = mid + 1; else hi = mid;
       }
-    } else {                                                     // storage form {:absent [el…] :present [el…]}
-      IPersistentMap dm = (IPersistentMap) diff;
-      for (ISeq s = RT.seq(dm.valAt(KW_ABSENT));  s != null; s = s.next()) m = (PersistentTreeMap) m.without(s.first());
-      for (ISeq s = RT.seq(dm.valAt(KW_PRESENT)); s != null; s = s.next()) m = (PersistentTreeMap) m.assoc(s.first(), s.first());
+      System.arraycopy(old, from, keys, n, lo - from);
+      n += lo - from;
+      from = (lo < base._len && cmp.compare(old[lo], e.key()) == 0) ? lo + 1 : lo;
+      if (!Slot.ABSENT.equals(e.val())) keys[n++] = e.val();     // the value carries the current element
     }
-    int n = m.count();
-    Object[] keys = new Object[n];
-    int i = 0;
-    for (ISeq s = RT.seq(m); s != null; s = s.next()) keys[i++] = ((IMapEntry) s.first()).val();
-    return new Leaf(n, (Key[]) keys, _settings);
+    System.arraycopy(old, from, keys, n, base._len - from);
+    n += base._len - from;
+    return new Leaf(n, (Key[]) ((n == keys.length) ? keys : Arrays.copyOf(keys, n)), _settings);
   }
 
   // Push one level down: install the nested diff as base's own _slots (each grandchild's
   // diff + ĝ, anchored at base's durable child address) and set base's aggregates from ĝ.
   // Grandchildren project lazily on their own descent.
-  private Branch<Key, Address> projectBranch(Branch<Key, Address> base, Slot sl) {
+  private Branch<Key, Address> projectBranch(Branch<Key, Address> base, Slot sl, Address address) {
     // Project onto a COPY — never mutate `base`. Caching IStorage impls (e.g. datahike's
     // CachedStorage) return restored nodes SHARED BY ADDRESS across tree versions, and this
     // projection is VERSION-SPECIFIC: consecutive commits buffer against the same durable
@@ -3214,8 +3358,9 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     // always returned a fresh Leaf. children stay null on the copy: a grandchild with a
     // nested slot must be projected by the copy's own descent, and a passthrough
     // grandchild re-restores through the (pristine) cache.
-    Object[] slots = new Object[base._keys.length];
     final NodeState<Address> bs = base._state;                   // one snapshot of base
+    final Object[] own = (bs.buf != null) ? bs.buf.slots : null;
+    final Object[] slots = (own != null) ? Arrays.copyOf(own, base._keys.length) : new Object[base._keys.length];
     Address[] baseAddresses = bs.addresses;
     Key[] newKeys = Arrays.copyOf(base._keys, base._keys.length);
     for (ISeq s = RT.seq(sl.diff); s != null; s = s.next()) {
@@ -3226,6 +3371,9 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
       Object measure = entry.valAt(KW_MEASURE);
       Object d = entry.valAt(KW_DIFF);
       Object mk = entry.valAt(KW_MAXKEY);
+      // On top of what the base holds itself for this grandchild. Stores written before slots
+      // were relative to the child's blob repeat all of that here; stacking them gives the same.
+      if (slots[i] != null) d = stackDiffs(((Slot) slots[i]).diff, d, base._level - 1, _projCmp);
       slots[i] = new Slot(d, cnt, measure, baseAddresses[i]);    // anchor = grandchild's durable address
       // Restore the separator ON THE COPY: base came from the anchor (old durable object)
       // whose _keys[i] is the PRE-diff max. The diff changed child i's max, so fix the
@@ -3233,8 +3381,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
       // verified diff-buf-v5 read bug).
       if (mk != null) newKeys[i] = (Key) mk;
     }
-    // The copy's slots REPLACE any slots base's own blob carried (parent's nested diff is
-    // the complete superseding state — same semantics as the historical in-place install).
+    // The copy's slots are base's own with the parent's difference on top.
     // ĝ.count / ĝ.measure — no child summing. installSlots on the unpublished copy is
     // single-threaded by construction.
     //
@@ -3253,7 +3400,8 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
         ? Arrays.copyOf(baseAddresses, baseAddresses.length) : null;
     Branch<Key, Address> proj = new Branch<>(base._level, base._len, newKeys, projAddresses,
                                              null, sl.count, sl.measure, _projCmp, base._settings);
-    proj.installSlots(slots, BUF_LAZY);
+    proj.checkBuffers(slots);
+    proj.installBuf(new BufState(slots, BUF_LAZY, own, address));
     // The base's array describes its children as of the base's own blob; the nested diff
     // carries the current measure of every grandchild that changed since. Any of them
     // missing leaves the copy without an array, which is the safe direction.
@@ -3374,7 +3522,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
    * a stored one would share branches that are not settled, and storing the one would change
    * the other: it would name nodes that only the one has written.
    */
-  private Branch<Key, Address> bufferedForm(IStorage storage) {
+  private Branch<Key, Address> bufferedForm(IStorage storage, Object restate) {
     final NodeState<Address> s = _state;                          // one snapshot
     Address[] addresses = null;
     Object[] children = null;
@@ -3399,15 +3547,19 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
       addresses[i] = (Address) sl.anchor;
       Object c = _settings.readReference(children[i]);
       if (c instanceof Branch) {
-        final Branch b = ((Branch) c).bufferedForm(storage);
-        if (sl.diff == null) slots[i] = new Slot(assembleNested(storage, b), sl.count, sl.measure, sl.anchor, slotBE(sl));
+        final Slot then = (s.buf.stored != null) ? (Slot) s.buf.stored[i] : null;
+        final Object r = toRestate(then, diffAt(restate, (long) i));
+        final Branch b = ((Branch) c).bufferedForm(storage, r);
+        final Object d = b.deltaSinceStored(sl.anchor, r);
+        assert d != null : "diff-buf: a branch is buffered in its parent although a child of it cannot be";
+        slots[i] = new Slot(d, sl.count, sl.measure, sl.anchor);
         c = b;
       }
       children[i] = _settings.makeReference(c);
     }
     if (addresses == null) return this;
     final Branch<Key, Address> copy = withSalt(null);
-    copy._state = new NodeState<>(addresses, children, new BufState(slots, bufEntriesOf(s.buf)));
+    copy._state = new NodeState<>(addresses, children, s.buf.with(slots, BUF_LAZY));
     return copy;
   }
 
@@ -3579,8 +3731,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     // so a flush never triggers a read; clean buffered-passthrough children consume budget
     // but are left untouched (flushing them would require loading their anchor). The running
     // total stays <= B strictly. See doc/diff-buffering.md (Store / eviction policy).
-    refreshMarkerSlots(storage);   // D2
-    assert assertBufEntries(storage);  // -ea oracle: delta-maintained total == fresh subtree walk
+    assert _level > 1 || assertBufEntries(storage);  // -ea oracle: delta-maintained total == fresh walk
 
     // Single-snapshot / single-publish settle (see NodeState): all three passes read ONE
     // snapshot of the whole per-child state and stage their updates on LOCAL copies of
@@ -3636,6 +3787,8 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
         writeList.add(i);
       } else if (sl.bufEntries == BUF_WRITE) {                  // subtree rebalanced (poison) ⇒ must write
         writeList.add(i);
+      } else if (_level == 1 && passesSeparator(sl.diff, i)) {
+        writeList.add(i);
       } else {                                                  // content-only ⇒ bufferable
         // RESOLVE, don't read raw — the passthrough arm above already calls slotBE(sl) for
         // exactly this quantity. A slot reconstructed from storage carries Slot.LAZY (-2)
@@ -3654,10 +3807,14 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
         // also re-deposits its slot with a computed size. That makes this a latent
         // inconsistency rather than a live defect, and the reason to close it is that the
         // two arms must not disagree about how to read the same field.
-        csz[i] = slotBE(sl);
-        cnested[i] = (sl.diff != null) ? sl.diff                // leaf-diff, or restored-nested branch-diff
-                   : assembleNested(storage, (Branch)(ANode) _settings.readReference(children0[i])); // live branch marker
-        bufferable.add(i);
+        if (_level == 1) {
+          csz[i] = slotBE(sl);
+          cnested[i] = sl.diff;
+        } else {
+          cnested[i] = ((Branch)(ANode) _settings.readReference(children0[i])).deltaSinceStored(sl.anchor, null);
+          csz[i] = diffSize(cnested[i], _level - 1);
+        }
+        if (_level > 1 && cnested[i] == null) writeList.add(i); else bufferable.add(i);
       }
     }
 
@@ -3690,7 +3847,7 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
         if (newChildren != null && newChildren[i] instanceof ANode) {
           if (newChildren == children0) newChildren = Arrays.copyOf(children0, children0.length);
           final Object c = newChildren[i];
-          newChildren[i] = _settings.makeReference((c instanceof Branch) ? ((Branch) c).bufferedForm(storage) : c);
+          newChildren[i] = _settings.makeReference((c instanceof Branch) ? ((Branch) c).bufferedForm(storage, null) : c);
         }
       } else {
         writeList.add(i);                                       // doesn't fit ⇒ flush
@@ -3756,9 +3913,17 @@ public class Branch<Key, Address> extends ANode<Key, Address> implements ISubtre
     // storage.store(this) so the serializer (slotsForStorage / addresses()) sees the
     // settled state, exactly as the old in-place mutation did. children are WRAPPED per
     // `:ref-type`, same as the baseline settle — see the staging comment above.
-    _state = new NodeState<>(newAddresses, newChildren, new BufState(newSlots, embedded));
+    final BufState settled = new BufState(newSlots, embedded, newSlots, null);
+    _state = new NodeState<>(newAddresses, newChildren, settled);
     _cmLazy = false;   // written with its array
-    return storage.store(this);
+    final Address address = storage.store(this);
+    for (;;) {                                                  // a reader may fill in children meanwhile
+      final NodeState<Address> cur = _state;
+      if (cur.buf != settled) break;
+      if (STATE_UPDATER.compareAndSet(this, cur, new NodeState<>(cur.addresses, cur.children,
+                                                                new BufState(newSlots, embedded, newSlots, address)))) break;
+    }
+    return address;
   }
 
   public String str(IStorage storage, int lvl) {

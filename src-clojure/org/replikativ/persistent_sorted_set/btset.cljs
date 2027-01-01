@@ -153,7 +153,7 @@
      (branch/with-child-measures!
        (Branch. lvl (arrays/amap node/max-key carr) carr
                 (when addresses-seq (arrays/into-array addresses-seq))
-                subtree-count measure settings nil 0 projcmp nil false)))))
+                subtree-count measure settings nil 0 projcmp nil false nil)))))
 
 (defn- mst-children
   "Materialize a branch's children (storage-aware) → (async [children-vec addresses-vec]). Each
@@ -322,7 +322,7 @@
              total (.-_measure root) (.-settings root)
              (when-some [sl (.-_slots root)] (.slice sl))
              (.-_bufEntries root) (.-_projCmp root)
-             (.-_childMeasures root) (boolean (.-_cmLazy root)))
+             (.-_childMeasures root) (boolean (.-_cmLazy root)) (.-_stored root))
     root))
 
 (defn conjoin
@@ -578,6 +578,25 @@
                          (storage/markFreed (.-storage set) (.-address set)))
                        (BTSet. copy (.-cnt set) (.-comparator set) (.-meta set)
                                UNINITIALIZED_HASH (.-storage set) nil (.-settings set)))))))))
+
+(defn erase
+  "See `org.replikativ.persistent-sorted-set/erase`."
+  [^BTSet set key cmp {:keys [sync?] :or {sync? true} :as opts}]
+  (async+sync sync?
+              (async
+               (let [root (await (-root set opts))
+                     storage (.-storage set)]
+                 ;; Without buffered changes a removal writes the path, and an absent key is nowhere.
+                 (if (or (not (instance? Branch root))
+                         (not (pos? (or (:diff-buf-size (.-settings root)) 0)))
+                         (pos? (cmp key (node/max-key root))))
+                   (await (disjoin set key cmp opts))
+                   (let [nb (await (branch/rewrite-path root storage key cmp opts))]
+                     (when (and storage (.-address set))
+                       (storage/markFreed storage (.-address set)))
+                     (await (disjoin (BTSet. nb (.-cnt set) (.-comparator set) (.-meta set)
+                                             UNINITIALIZED_HASH storage nil (.-settings set))
+                                     key cmp opts))))))))
 
 (defn store
   ([^BTSet set arg]
@@ -2180,7 +2199,7 @@
                                              child-measure
                                            ;; diff-buf: bulk-built branch — _bufEntries = 0 (no slots,
                                            ;; anchorless ⇒ written wholesale at store). See branch.cljs.
-                                             settings nil 0 cmp nil false)))))
+                                             settings nil 0 cmp nil false nil)))))
          (inc shift))))))
 
 (defn ^BTSet from-sequential [cmp seq opts]
@@ -2262,7 +2281,7 @@
     ;; _projCmp = cmp: matches every other bulk-built branch (from-sorted-array-count).
     ;; the children's measures are in hand (`ms`), so the record costs nothing here
     (Branch. lvl ks nil as cnt meas settings nil 0 cmp
-             (when (some? meas) (.slice ms 0 n)) false)))
+             (when (some? meas) (.slice ms 0 n)) false nil)))
 
 (defn ^BTSet from-sorted-seq
   "Bulk-build a set from a SORTED, DISTINCT seq, storing every node as it fills.

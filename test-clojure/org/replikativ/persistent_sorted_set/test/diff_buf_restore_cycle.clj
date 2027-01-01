@@ -131,7 +131,7 @@
 (deftest a-set-may-declare-a-budget-its-nodes-do-not-carry
   (testing "DEFECT B. Set buffers at 128, the storage rebuilds nodes at 0.
 
-            Was a ClassCastException out of `Branch.assembleNested`. Fixing that
+            Was a ClassCastException out of the assembling of nested diffs. Fixing that
             stopped the crash but not the wrongness: the diff-buf stress sweep
             then found this configuration returning wrong CONTENT with a
             MATCHING count — substituted elements — on 5 of 5 seeds.
@@ -143,8 +143,8 @@
     (let [r (cycle-once 8000 64 128 0 8 48)]
       (is (= "java.lang.IllegalStateException" (:threw r))
           (str "expected a refusal, got " (pr-str r)))
-      (is (re-find #"bufferedForm" (str (:at r)))
-          "refused where the incoherence is first visible: when the change would be lost")))
+      (is (re-find #"checkBuffers" (str (:at r)))
+          "refused where the incoherence is first visible: when the node is rebuilt")))
   (testing "the converse — a set that declares NO budget over nodes that carry
             one — is the REALIZABLE direction (a blob knows its budget, a caller
             restoring without opts does not) and must keep working, via root()'s

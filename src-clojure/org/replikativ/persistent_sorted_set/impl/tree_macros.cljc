@@ -11,7 +11,8 @@
 (def ^:private accessors
   '{:children children, :addresses addresses, :subtree-count subtreeCount,
     :_measure nodeMeasure, :_slots slots, :_bufEntries bufferEntries,
-    :_projCmp projectionComparator, :_childMeasures childMeasures, :_cmLazy lazyMeasureRecord})
+    :_projCmp projectionComparator, :_childMeasures childMeasures, :_cmLazy lazyMeasureRecord,
+    :_stored storedNode})
 
 (defmacro read-field [branch field]
   (if (or (:ns &env) #?(:jolt true :clj false))

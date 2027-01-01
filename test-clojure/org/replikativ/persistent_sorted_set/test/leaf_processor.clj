@@ -945,6 +945,20 @@
             (str "and the message must name the conflict, got: "
                  (some-> ^IllegalStateException e .getMessage)))))))
 
+(deftest a-write-with-a-processor-is-refused-where-a-branch-below-the-root-holds-changes
+  (let [storage (explicit-storage 16 256)
+        plain   {:comparator compare :branching-factor 16 :ref-type :strong}
+        s0      (set/from-sorted-array compare (object-array (range 0 30000 10)) 3000
+                                       (assoc plain :storage storage :diff-buf-size 256))
+        _       (set/store s0 storage)
+        s1      (reduce #(set/conj %1 %2 compare) s0 [5 15 25 35])
+        a1      (set/store s1 storage {:root-buffer 0 :branch-buffer 256})
+        opened  (set/restore-by compare a1 storage (assoc plain :leaf-processor (identity-processor)))]
+    (is (zero? (.bufEntries ^Branch (.root ^PersistentSortedSet opened))) "opening it finds nothing in the root")
+    (is (= (vec s1) (vec opened)) "reading is fine")
+    (doseq [[op f] {"conj" #(set/conj % 7 compare), "disj" #(set/disj % 20 compare), "replace" #(set/replace % 20 20 compare)}]
+      (is (thrown-with-msg? IllegalStateException #"leafProcessor" (f opened)) op))))
+
 ;; ---------------------------------------------------------------------------
 ;; Naming a diff-buf budget together with a processor
 ;;

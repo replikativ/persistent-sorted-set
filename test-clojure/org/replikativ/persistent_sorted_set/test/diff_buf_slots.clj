@@ -10,8 +10,9 @@
      * LAZY SLOT SIZING -- `store` Pass 1 read `Slot.LAZY` raw when sizing a bufferable
        child. Needs budget 256 and then 1, so the same child is buffered in one run and
        flushed in the other.
-     * MARKER SLOT STALENESS -- needs budget 1 or 2. At the suite's usual 256 nothing here
-       fires at all.
+     * SHARED BRANCHES -- one version stores a branch that another one still holds with a slot
+       naming the node from before. Needs budget 1 or 2: at the suite's usual 256 nothing is
+       written below the root.
 
    NEVER a bare `(Settings.)` in this namespace. Its budget comes from the `pss.diffBufSize`
    system property -- 256 under the `:test` alias, 0 otherwise -- so a bare one silently
@@ -199,7 +200,7 @@
                would be re-pointed to if it had been buffered"))))))
 
 ;; ===========================================================================
-;; 3. a marker slot's staleness is only detectable while the child is resident
+;; 3. a branch that two versions share and one of them has stored
 ;; ===========================================================================
 
 (def ^:private cmp (fn [a b] (compare (first a) (first b))))
@@ -225,10 +226,12 @@
 (defn- field ^java.lang.reflect.Field [^Class c ^String n]
   (doto (.getDeclaredField c n) (.setAccessible true)))
 
+(defn- buf-of [^Branch b]
+  (let [st (.get (field Branch "_state") b)]
+    (.get (field (class st) "buf") st)))
+
 (defn- published-slots [^Branch b]
-  (let [st  (.get (field Branch "_state") b)
-        buf (.get (field (class st) "buf") st)]
-    (when buf (.get (field (class buf) "slots") buf))))
+  (when-let [buf (buf-of b)] (.get (field (class buf) "slots") buf)))
 
 (defn- slot-field [sl ^String n]
   (.get (field (class sl) n) sl))
@@ -239,11 +242,14 @@
                     (if (instance? Reference x) (.get ^Reference x) x)))
           (range (.len b)))))
 
-(defn- stale-markers
-  "Marker slots (diff == null, anchor != null) whose cached size disagrees with the live
-   child. Returns {:stale n :low n} — `low` counts the DANGEROUS direction."
+(defn- stored-at [^Branch b]
+  (when-let [buf (buf-of b)] (.get (field (class buf) "storedAt") buf)))
+
+(defn- settled-elsewhere
+  "How many changed branches below `s` are now made from another stored node than the one
+   their parent's slot names. Another version that shares the branch has stored it."
   [^PersistentSortedSet s]
-  (let [acc (atom {:stale 0 :low 0})]
+  (let [n (atom 0)]
     (letfn [(w [x]
               (when (instance? Branch x)
                 (let [^Branch b x sls (published-slots b) cs (resident-children b)]
@@ -251,15 +257,12 @@
                     (let [sl (when sls (aget ^objects sls i)) c (nth cs i)]
                       (when (and sl (instance? Branch c)
                                  (nil? (slot-field sl "diff"))
-                                 (some? (slot-field sl "anchor")))
-                        (let [cached (long (slot-field sl "bufEntries"))
-                              live   (.bufEntries ^Branch c)]
-                          (when (and (not= cached live) (not= cached -1))
-                            (swap! acc update :stale inc)
-                            (when (< cached live) (swap! acc update :low inc)))))))
+                                 (some? (slot-field sl "anchor"))
+                                 (not= (slot-field sl "anchor") (stored-at c)))
+                        (swap! n inc))))
                   (doseq [c cs] (w c)))))]
       (w (.root s)))
-    @acc))
+    @n))
 
 ;; --- the budget oracle: entries embedded in a written branch blob ------------------------
 (defn- nentries [diff child-level]
@@ -276,9 +279,9 @@
 (def ^:private cases
   [[6 1 2000 6 20] [6 1 2000 3 20] [4 1 2000 3 60] [8 2 600 2 20] [4 2 600 1 20]])
 
-(deftest a-stale-marker-slot-is-safe-high-and-content-survives
+(deftest a-branch-another-version-has-stored-is-not-misread
   (testing "storing an ancestor settles a shared child under a descendant's feet"
-    (let [totals (atom {:stale 0 :low 0})]
+    (let [totals (atom 0)]
       (doseq [[bf b n seed nops] cases]
         (let [st   (lcg seed)
               disk (atom {})
@@ -295,22 +298,17 @@
               lbl  (str "bf=" bf " B=" b " n=" n " seed=" seed)
               ;; store the ANCESTOR first — this is what settles the shared child
               a1   (ss/store v1 (storage disk bf b))
-              seen (stale-markers v2)
-              _    (swap! totals #(merge-with + % seen))
+              seen (settled-elsewhere v2)
+              _    (swap! totals + seen)
               a2   (ss/store v2 (storage disk bf b))]
-          (is (zero? (:low seen))
-              (str lbl ": a stale slot must never be stale-LOW (cached < live). Stale-low
-                   under-counts the budget and lets a written branch exceed B. Saw "
-                   (:low seen)))
           (is (= c1 (vec (seq (ss/restore-by cmp a1 (storage disk bf b) o))))
               (str lbl ": v1 round-trips"))
           (is (= c2 (vec (seq (ss/restore-by cmp a2 (storage disk bf b) o))))
-              (str lbl ": v2 round-trips — the version whose slot went stale"))
+              (str lbl ": v2 round-trips — its slot names the node from before"))
           (is (every? #(<= (blob-embedded %) b)
                       (filter #(re-find #":slots" %) (vals @disk)))
               (str lbl ": every written branch still satisfies Σ embedded <= B"))))
       ;; PRECONDITION, asserted last so the per-case failures above read first.
-      (is (pos? (:stale @totals))
-          (str "NO stale marker slot was observed in any case, so this namespace proved
-               nothing. The shape or the budgets no longer reach the condition — fix the
-               fixture rather than deleting the assertion. Totals: " (pr-str @totals))))))
+      (is (pos? @totals)
+          "no shared branch was stored by the other version, so this test proved nothing:
+           fix the fixture rather than deleting the assertion"))))

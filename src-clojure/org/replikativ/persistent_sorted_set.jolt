@@ -93,7 +93,7 @@
                           (entry (branch/->Branch level (to-array (map :key children))
                                                  nil (to-array (map :address children))
                                                  (reduce + 0 (map :count children)) total settings
-                                                 nil 0 cmp (when (some? total) (to-array ms)) false)))
+                                                 nil 0 cmp (when (some? total) (to-array ms)) false nil)))
                         (branch/promote-root (to-array children) settings cmp -1)))]
     (if-let [root (bulk/build-levels (checked-keys cmp nil xs) avg max-bf make-leaf make-branch)]
       (if stream?
