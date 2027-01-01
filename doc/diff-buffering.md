@@ -485,7 +485,7 @@ and strings. Both read the same.
 - Only enable it with a **slots-aware `IStorage`** (see the storage contract above).
 - Readers without diff-buf support cannot read slot-bearing objects, so a consumer should
   bump its store/version guard when it starts writing them. The same holds for this library
-  before 0.5.159 and a tree with changes in branches below the root: it took a parent's slot for
+  before 0.5.160 and a tree with changes in branches below the root: it took a parent's slot for
   all changes of the child, and would miss those that only the child's own blob has. The other
   way round is fine: slots that repeat what the child holds stack to the same content.
 
@@ -525,7 +525,7 @@ For a key that was removed before, two cases are not covered, because a search f
 lead to the node that still mentions it. Erase such a key instead of removing it, or write the whole
 tree anew:
 
-- The removal was buffered by a version of this library before 0.5.159, and the key was the largest
+- The removal was buffered by a version of this library before 0.5.160, and the key was the largest
   of its leaf.
 - `replace` has since moved another element past the key: with `[2 1]` removed, `[2 0]` replaced by
   `[2 2]` under a comparator of the first part only. An index that has at most one element for each
