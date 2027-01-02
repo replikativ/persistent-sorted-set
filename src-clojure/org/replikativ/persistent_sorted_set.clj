@@ -10,7 +10,7 @@
    [java.lang.ref SoftReference]
    [java.util Comparator Arrays]
    [java.util.function BiConsumer]
-   [org.replikativ.persistent_sorted_set ANode ArrayUtil Branch IBoundary IMeasure IStorage ISubtreeCount Leaf PersistentSortedSet RefType Settings Seq]))
+   [org.replikativ.persistent_sorted_set ANode ArrayUtil Branch IBoundary IMeasure IStorage ISubtreeCount Leaf PersistentSortedSet RefType Settings Seq Slot]))
 
 (set! *warn-on-reflection* true)
 
@@ -844,11 +844,11 @@
 ;; The walk is LEVEL-SYNCHRONIZED and never loads a node it can prove it does
 ;; not need. A frontier entry names a node without loading it:
 ;;
-;;     [node parent idx addr prunable?]
+;;     [node parent idx addr changes]
 ;;
 ;; `node` is nil until materialized, `addr` is the stored address (nil for a
-;; node that has never been stored), and `prunable?` says whether that address
-;; can be trusted to stand for the contents.
+;; node that has never been stored), and `changes` is what the parent holds for
+;; the node on top of what is stored at `addr`, see `buffered-changes`.
 ;;
 ;; Each round: intersect the two frontiers' addresses, drop what both sides
 ;; hold, and load only the remainder. The addresses come from the parents,
@@ -858,12 +858,21 @@
 ;; whole, and on a 100 000-element set read all 392 nodes to report a
 ;; two-element delta.
 
+(defn- buffered-changes
+  "What `slot` of a branch at `level` says about its child: `:none` if the stored
+   node is the child as it is, the changes if the child is a leaf, and nil if the
+   slot does not tell. The latter holds for a branch, whose changes are below it."
+  [level ^Slot slot]
+  (cond (nil? slot)         :none
+        (== 1 (long level)) (.-diff slot)))
+
 (defn- child-refs
   "Frontier entries for every child of `branches` (already materialized)."
   [branches]
   (into []
         (mapcat (fn [[node]]
                   (let [^Branch b node
+                        level (.level b)
                         ;; ONE snapshot for the pair. `addressArray` and `slots` are two
                         ;; independent volatile reads, and this decides prunability from
                         ;; BOTH — a pre-settle address paired with post-settle slots names
@@ -874,25 +883,12 @@
                         addrs (aget ^objects pair 0)
                         ;; diff-buf: a branch buffers a child's changes in its
                         ;; OWN slots and leaves the child's ADDRESS untouched,
-                        ;; so for a buffered child an address match no longer
-                        ;; proves the subtrees are equal. Measured before this
-                        ;; guard existed: a 5000-element set with 7 additions
-                        ;; reported NONE of them under -Dpss.diffBufSize=256.
-                        ;;
-                        ;; The guard is per CHILD, not per branch. `bufEntries`
-                        ;; is a whole-branch count, and using it made one
-                        ;; buffered child poison all 390 of its siblings —
-                        ;; correct, but it read every node of a 100 000-element
-                        ;; set for a two-element delta. `slots` is indexed by
-                        ;; child and equally IO-free: a nil slot means that
-                        ;; child has no buffered diff, so its address still
-                        ;; stands for its contents. A non-nil slot is
-                        ;; unprunable whatever its shape — for a BRANCH child
-                        ;; `diff` is null and the real diff lives in the
-                        ;; subtree, so nil-diff does not mean nil-change.
+                        ;; so for a buffered child an address match does not
+                        ;; prove that the subtrees are equal. It takes the
+                        ;; changes as well.
                         slots (aget ^objects pair 1)]
                     (map (fn [i] [nil b i (when addrs (aget ^objects addrs i))
-                                  (or (nil? slots) (nil? (aget ^objects slots i)))])
+                                  (buffered-changes level (when slots (aget ^objects slots i)))])
                          (range (.len b))))))
         branches))
 
@@ -903,21 +899,46 @@
           (if (some? node) ref (assoc ref 0 (.child parent storage (int idx)))))
         refs))
 
+(defn- changed-elements
+  "`[removed present]` of a leaf's buffered changes, each in the order of the set.
+   They are a sorted map from element to element or to the mark of a removed one,
+   or `{:absent [...] :present [...]}` as it is stored."
+  [changes]
+  (if (sorted? changes)
+    (reduce-kv (fn [[removed present] k v]
+                 (if (= Slot/ABSENT v)
+                   [(clojure.core/conj removed k) present]
+                   [removed (clojure.core/conj present v)]))
+               [[] []] changes)
+    [(:absent changes) (:present changes)]))
+
+(defn- same-changes?
+  "Whether two entries at the same address have the same elements under `cmp`:
+   nothing is buffered for either, or the same changes are."
+  [^java.util.Comparator cmp x y]
+  (or (and (some? x) (identical? x y))
+      (and (map? x) (map? y)
+           (let [same?  (fn [xs ys]
+                          (and (== (count xs) (count ys))
+                               (every? true? (map #(zero? (.compare cmp %1 %2)) xs ys))))
+                 [rx px] (changed-elements x)
+                 [ry py] (changed-elements y)]
+             (and (same? rx ry) (same? px py))))))
+
 (defn- prune-shared
-  "Drop from each frontier the entries the other side holds at the same
-   address — identical subtrees, which cannot contain a difference. No IO."
-  [fa fb]
-  (let [addrs   (fn [f] (into #{} (keep (fn [[_ _ _ addr prunable?]]
-                                          (when (and (some? addr) prunable?) addr)))
+  "Drop from each frontier the entries the other side holds at the same address with
+   the same buffered changes: identical subtrees, which cannot contain a
+   difference. No IO."
+  [cmp fa fb]
+  (let [by-addr (fn [f] (into {} (keep (fn [[_ _ _ addr changes]]
+                                         (when (some? addr) [addr changes])))
                               f))
-        sa      (addrs fa)
-        sb      (addrs fb)
-        shared? (fn [other] (fn [[_ _ _ addr prunable?]]
-                              (and (some? addr) prunable? (contains? other addr))))]
-    ;; an entry the OTHER side marked unprunable never entered its address set,
-    ;; so neither side prunes against a buffered branch.
-    [(into [] (remove (shared? sb)) fa)
-     (into [] (remove (shared? sa)) fb)]))
+        in-a    (by-addr fa)
+        shared  (into #{} (keep (fn [[addr changes]]
+                                  (when (same-changes? cmp (get in-a addr) changes) addr)))
+                      (by-addr fb))
+        keep-changed (fn [f] (into [] (remove (fn [[_ _ _ addr]] (contains? shared addr))) f))]
+    [(keep-changed fa) (keep-changed fb)]))
 
 (defn- descend
   "One level down. At level 0 the entries are leaves and contribute their keys
@@ -997,8 +1018,8 @@
              ;; the projection comparator that diff-buf needs on descent.
              root-a (.root a)
              root-b (.root b)]
-         (loop [fa [[root-a nil nil addr-a true]] la (.level ^ANode root-a)
-                fb [[root-b nil nil addr-b true]] lb (.level ^ANode root-b)
+         (loop [fa [[root-a nil nil addr-a :none]] la (.level ^ANode root-a)
+                fb [[root-b nil nil addr-b :none]] lb (.level ^ANode root-b)
                 ca [] cb []]
            (let [la (if (clojure.core/seq fa) (long la) -1)
                  lb (if (clojure.core/seq fb) (long lb) -1)]
@@ -1007,7 +1028,7 @@
                ;; addresses only mean the same thing at the same level, and a
                ;; shared node keeps its level, so pruning across unequal levels
                ;; would find nothing. Walk the deeper side down until they meet.
-               (let [[fa fb]   (if (== la lb) (prune-shared fa fb) [fa fb])
+               (let [[fa fb]   (if (== la lb) (prune-shared cmp fa fb) [fa fb])
                      la        (if (clojure.core/seq fa) la -1)
                      lb        (if (clojure.core/seq fb) lb -1)
                      down-a?   (and (>= la 0) (>= la lb))
@@ -1070,14 +1091,15 @@
    (let [addr-a (.-_address a)
          addr-b (.-_address b)]
      (when-not (and (some? addr-a) (= addr-a addr-b))
-       (let [root-a (.root a)
+       (let [cmp    (.comparator b)
+             root-a (.root a)
              root-b (.root b)]
-         (loop [fa [[root-a nil nil addr-a true]] la (.level ^ANode root-a)
-                fb [[root-b nil nil addr-b true]] lb (.level ^ANode root-b)]
+         (loop [fa [[root-a nil nil addr-a :none]] la (.level ^ANode root-a)
+                fb [[root-b nil nil addr-b :none]] lb (.level ^ANode root-b)]
            (let [la (if (clojure.core/seq fa) (long la) -1)
                  lb (if (clojure.core/seq fb) (long lb) -1)]
              (when-not (and (neg? la) (neg? lb))
-               (let [[fa fb] (if (== la lb) (prune-shared fa fb) [fa fb])
+               (let [[fa fb] (if (== la lb) (prune-shared cmp fa fb) [fa fb])
                      la      (if (clojure.core/seq fa) la -1)
                      lb      (if (clojure.core/seq fb) lb -1)
                      down-a? (and (>= la 0) (>= la lb))
