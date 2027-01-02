@@ -1,5 +1,10 @@
 # Unreleased
 
+- **`diff` and `walk-delta` no longer read leaves that have the same buffered changes on both
+  sides.** With `:diff-buf-size` above 0, each leaf with a buffered change was loaded and merged
+  for both sets, whether the change was new or not. With many such leaves a small difference
+  cost as much as a walk over all of them.
+
 - **Every branch keeps buffered changes of its own.** A branch below the root used to lose its
   buffer whenever its parent buffered a change for it: the parent's slot repeated everything,
   grew with each commit and soon did not fit. Now what the parent holds comes on top of what the

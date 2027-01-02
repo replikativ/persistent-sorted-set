@@ -271,6 +271,62 @@
   (let [r (tc/quick-check cases forks-hold)]
     (is (:pass? r) (pr-str (select-keys r [:shrunk :seed])))))
 
+;; `diff` and `walk-delta` leave out a leaf that both sides have at the same address, if the same
+;; changes are buffered for it.
+
+(defn- addresses [st addr] (into #{addr} (mapcat :addresses) (blobs st addr)))
+
+(defn- keys-of [d] (-> d (update :added #(map first %)) (update :removed #(map first %))))
+
+(def ^:private differences-hold
+  "Of every two versions, as they are in memory and as they are read."
+  (prop/for-all
+   [bf     (gen/elements [4 8])
+    start  (gen/vector (gen/choose 0 1500) 0 1200)
+    revisions? gen/boolean
+    rounds (gen/vector (gen/tuple (gen-ops 12) gen-buffers (gen/elements [:keep :warm :cold]) gen/nat) 1 8)]
+   (binding [*bf* bf, *revisions* revisions?]
+     (let [st (->Disk (atom {}) nil)
+           versions
+           (loop [versions [[(into (empty-set st) (elements start)) (into (sorted-map) (elements start)) nil]]
+                  [[ops [rb bb] then from] & more] rounds]
+             (let [[s model] (nth versions (- (count versions) 1 (mod from (min 3 (count versions)))))
+                   s     (change s ops)
+                   addr  (set/store s st {:root-buffer rb :branch-buffer bb})
+                   s     (case then :keep s :warm (warm addr st) :cold (cold addr st))
+                   versions (conj versions [s (change-model model ops) addr])]
+               (if more (recur versions more) (subvec versions 1))))]
+       (every? (fn [[[s m a] [s' m' a']]]
+                 (let [expected {:added (remove m (keys m')) :removed (remove m' (keys m))}
+                       visited  (atom #{})]
+                   (set/walk-delta (cold a st) (cold a' st) st #(swap! visited conj %))
+                   (and (= expected (keys-of (set/diff s s' st)))
+                        (= expected (keys-of (set/diff (cold a st) (cold a' st) st)))
+                        (every? (addresses st a') @visited)
+                        (every? (into @visited (addresses st a)) (addresses st a')))))
+               (for [x versions, y versions] [x y]))))))
+
+(deftest differences-of-versions-with-buffered-changes
+  (let [r (tc/quick-check (quot cases 4) differences-hold)]
+    (is (:pass? r) (pr-str (select-keys r [:shrunk :seed])))))
+
+(deftest a-difference-does-not-read-leaves-with-the-same-buffered-changes
+  (doseq [buffers [{:root-buffer 100000} {:root-buffer 0 :branch-buffer 100000} {:root-buffer 30 :branch-buffer 100000}]]
+    (let [st    (->Disk (atom {}) nil)
+          base  (into (empty-set st) (elements (range 0 4000 2)))
+          _     (set/store base st {:root-buffer 0})
+          s     (into base (elements (range 1 4000 20)))
+          a     (set/store s st buffers)
+          b     (set/store (change s [[:+ 1003 1] [:- 2000 1]]) st buffers)
+          read  (->Disk (:*disk st) (atom {}))
+          leaves #(count (remove :addresses (map nodes/node->blob (vals @(:cache read)))))]
+      (is (< 150 (reduce + (map held (blobs st a)))))
+      (is (= {:added [1003] :removed [2000]} (keys-of (set/diff (warm a read) (warm b read) read))))
+      (is (<= (leaves) 2) "of two hundred that have buffered changes")
+      (reset! (:cache read) {})
+      (set/walk-delta (warm a read) (warm b read) read identity)
+      (is (<= (leaves) 2)))))
+
 (defn- mentioned "Every key that a node says anything about: elements, separators, buffered changes." [st addr]
   (into #{} (comp (mapcat #(tree-seq coll? seq (select-keys % [:keys :slots])))
                   (filter #(and (vector? %) (= 2 (count %)) (int? (first %)) (int? (number (second %)))))
