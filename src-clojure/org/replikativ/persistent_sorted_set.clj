@@ -916,7 +916,7 @@
   "Whether two entries at the same address have the same elements under `cmp`:
    nothing is buffered for either, or the same changes are."
   [^java.util.Comparator cmp x y]
-  (or (and (some? x) (identical? x y))
+  (or (and (= :none x) (= :none y))
       (and (map? x) (map? y)
            (let [same?  (fn [xs ys]
                           (and (== (count xs) (count ys))
